@@ -14,7 +14,18 @@ public enum KkrpcError: Error {
 public protocol Transport {
     func read() async throws -> String?
     func write(_ message: String) async throws
+    func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws
     func close() async
+}
+
+public extension Transport {
+    /// Writes a message after an optional dispatch-time admission check.
+    ///
+    /// Transports without a dispatch boundary keep their existing write path and
+    /// don't evaluate `admit`.
+    func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws {
+        try await write(message)
+    }
 }
 
 public struct StdioTransport: Transport {

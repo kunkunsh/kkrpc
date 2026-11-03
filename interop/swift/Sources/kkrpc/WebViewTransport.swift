@@ -2,6 +2,46 @@
 import Foundation
 import WebKit
 
+/// Main-actor execution seam so delivery can be tested without a live WebView.
+@MainActor
+public protocol ScriptRunner: AnyObject {
+    func run(_ functionBody: String, arguments: [String: Any], in world: WKContentWorld)
+}
+
+@MainActor
+extension WKWebView: ScriptRunner {
+    public func run(_ functionBody: String, arguments: [String: Any], in world: WKContentWorld) {
+        callAsyncJavaScript(
+            functionBody,
+            arguments: arguments,
+            in: nil,
+            in: world,
+            completionHandler: nil
+        )
+    }
+}
+
+/// Fixed JavaScript inputs and byte bounds for a policy-backed delivery.
+@MainActor
+public final class DeliveryPolicy {
+    public let script: String
+    public let world: WKContentWorld
+    public let maxFrameBytes: Int
+    public let argumentBuilder: @MainActor (String) -> [String: Any]
+
+    public init(
+        script: String,
+        world: WKContentWorld,
+        maxFrameBytes: Int,
+        argumentBuilder: @escaping @MainActor (String) -> [String: Any]
+    ) {
+        self.script = script
+        self.world = world
+        self.maxFrameBytes = maxFrameBytes
+        self.argumentBuilder = argumentBuilder
+    }
+}
+
 /// A ``Transport`` between a native application and a page it is hosting in a
 /// `WKWebView`.
 ///
@@ -29,7 +69,8 @@ import WebKit
 /// made during startup is lost, which is exactly when a host wants to push a
 /// first snapshot.
 ///
-/// **It encodes the frame as a JSON string literal, not as an object literal.**
+/// **The default delivery path encodes the frame as a JSON string literal.**
+/// A policy-backed delivery instead uses a fixed script and named arguments.
 /// Interpolating a JSON object into a script is how a quote inside a device name
 /// becomes a syntax error; JSON's string grammar is a subset of JavaScript's, so
 /// a JSON-encoded string is always a valid literal.
@@ -37,10 +78,17 @@ public actor WebViewTransport: Transport {
     private let channelName: String
     private let receiveName: String
     private weak var webView: WKWebView?
+    private weak var scriptRunner: (any ScriptRunner)?
+    private let deliveryPolicy: DeliveryPolicy?
 
     private var inbox: [String] = []
     private var waiting: CheckedContinuation<String?, Never>?
-    private var pendingWrites: [String] = []
+    private struct PendingWrite {
+        let frame: String
+        let admit: @MainActor () -> Bool
+    }
+
+    private var pendingWrites: [PendingWrite] = []
     private var pageIsReady = false
     private var isClosed = false
 
@@ -50,8 +98,28 @@ public actor WebViewTransport: Transport {
     ///   - channelName: the name the page posts to and the host registered.
     ///   - receiveName: the page-side function the host calls. Defaults to the
     ///     TypeScript transport's own default.
-    public init(webView: WKWebView, channelName: String, receiveName: String? = nil) {
+    public init(
+        webView: WKWebView,
+        channelName: String,
+        receiveName: String? = nil,
+        deliveryPolicy: DeliveryPolicy? = nil
+    ) {
         self.webView = webView
+        self.scriptRunner = webView
+        self.deliveryPolicy = deliveryPolicy
+        self.channelName = channelName
+        self.receiveName = receiveName ?? "__kkrpc_\(channelName)"
+    }
+
+    init(
+        scriptRunner: any ScriptRunner,
+        channelName: String,
+        receiveName: String? = nil,
+        deliveryPolicy: DeliveryPolicy
+    ) {
+        self.webView = nil
+        self.scriptRunner = scriptRunner
+        self.deliveryPolicy = deliveryPolicy
         self.channelName = channelName
         self.receiveName = receiveName ?? "__kkrpc_\(channelName)"
     }
@@ -63,8 +131,8 @@ public actor WebViewTransport: Transport {
         pageIsReady = true
         let held = pendingWrites
         pendingWrites = []
-        for frame in held {
-            await evaluate(frame)
+        for pending in held {
+            await evaluate(pending.frame, admit: pending.admit)
         }
     }
 
@@ -112,14 +180,26 @@ public actor WebViewTransport: Transport {
     }
 
     public func write(_ message: String) async throws {
+        try await writeAdmitted(message, admit: { true })
+    }
+
+    public func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws {
         guard !isClosed else { throw KkrpcError.transportClosed }
         let frame = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !frame.isEmpty else { return }
+
+        if let deliveryPolicy {
+            let maxFrameBytes = deliveryPolicy.maxFrameBytes
+            guard frame.utf8.count <= maxFrameBytes else {
+                throw KkrpcError.encodingError
+            }
+        }
+
         guard pageIsReady else {
-            pendingWrites.append(frame)
+            pendingWrites.append(PendingWrite(frame: frame, admit: admit))
             return
         }
-        await evaluate(frame)
+        await evaluate(frame, admit: admit)
     }
 
     public func close() async {
@@ -137,11 +217,26 @@ public actor WebViewTransport: Transport {
     /// no other way to observe it without a live page.
     var heldWriteCountForTesting: Int { pendingWrites.count }
 
-    private func evaluate(_ frame: String) async {
+    private func evaluate(_ frame: String, admit: @escaping @MainActor () -> Bool) async {
+        if let deliveryPolicy {
+            let scriptRunner = self.scriptRunner
+            await MainActor.run {
+                let arguments = deliveryPolicy.argumentBuilder(frame)
+                guard admit() else { return }
+                scriptRunner?.run(
+                    deliveryPolicy.script,
+                    arguments: arguments,
+                    in: deliveryPolicy.world
+                )
+            }
+            return
+        }
+
         guard let literal = Self.javaScriptStringLiteral(frame) else { return }
         let script = "globalThis.\(receiveName) && globalThis.\(receiveName)(\(literal))"
         let webView = self.webView
         await MainActor.run {
+            guard admit() else { return }
             webView?.evaluateJavaScript(script, completionHandler: nil)
         }
     }

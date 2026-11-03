@@ -110,6 +110,10 @@ struct WriteOnlyTransport: Transport {
         try await inner.write(message)
     }
 
+    func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws {
+        try await inner.writeAdmitted(message, admit: admit)
+    }
+
     func close() async {
         // The channel owns the real transport's lifetime.
     }
