@@ -31,14 +31,28 @@ public actor Channel {
     /// - Parameters:
     ///   - transport: the transport both halves share.
     ///   - api: what the far side may call, in ``Server``'s `[String: Any]` tree.
-    public init(transport: Transport, api: [String: Any] = [:]) {
+    ///   - serverPolicy: the request surface the serving half accepts.
+    ///   - clientPolicy: the outbound and callback surface the calling half uses.
+    public init(
+        transport: Transport,
+        api: [String: Any] = [:],
+        serverPolicy: ServerPolicy = .unrestricted,
+        clientPolicy: ClientPolicy = .unrestricted
+    ) {
         self.transport = transport
         // **Both halves are given a silent transport, not this one.** Each would
         // otherwise start its own read loop against the real transport, which is
         // the race this type exists to remove. They keep their *write* path,
         // because a write is unambiguous.
-        self.server = Server(transport: WriteOnlyTransport(transport), api: api)
-        self.client = Client(transport: WriteOnlyTransport(transport))
+        self.server = Server(
+            transport: WriteOnlyTransport(transport),
+            api: api,
+            policy: serverPolicy
+        )
+        self.client = Client(
+            transport: WriteOnlyTransport(transport),
+            policy: clientPolicy
+        )
         Task { await self.start() }
     }
 

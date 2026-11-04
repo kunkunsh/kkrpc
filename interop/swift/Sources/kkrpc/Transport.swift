@@ -28,10 +28,60 @@ public extension Transport {
     }
 }
 
+/// Byte chunks in, one frame line at a time out.
+///
+/// A file handle hands back whatever is available, which is neither one whole
+/// frame nor a frame boundary: two frames can arrive in one chunk and one
+/// frame can straddle several chunks. The buffer keeps the bytes that do not
+/// yet form a line so the next read can complete them.
+private final class StdioLineBuffer {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer.append(data)
+    }
+
+    /// The next complete, non-blank line, or nil while no newline is buffered.
+    func nextLine() throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = Data(buffer[buffer.startIndex..<newlineIndex])
+            buffer.removeSubrange(buffer.startIndex...newlineIndex)
+            if let line = try Self.decode(lineData) {
+                return line
+            }
+        }
+        return nil
+    }
+
+    /// At end of input the trailing bytes, if any, form the last line.
+    func finish() throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !buffer.isEmpty else { return nil }
+        let remaining = Data(buffer)
+        buffer.removeAll()
+        return try Self.decode(remaining)
+    }
+
+    private static func decode(_ data: Data) throws -> String? {
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw KkrpcError.decodingError
+        }
+        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : line
+    }
+}
+
 public struct StdioTransport: Transport {
     private let input: FileHandle
     private let output: FileHandle
     private let lock = NSLock()
+    private let lines = StdioLineBuffer()
     
     public init(input: FileHandle = .standardInput, output: FileHandle = .standardOutput) {
         self.input = input
@@ -39,13 +89,16 @@ public struct StdioTransport: Transport {
     }
     
     public func read() async throws -> String? {
-        guard let data = input.availableData as Data?, !data.isEmpty else {
-            return nil
+        while true {
+            if let line = try lines.nextLine() {
+                return line
+            }
+            let data = input.availableData
+            if data.isEmpty {
+                return try lines.finish()
+            }
+            lines.append(data)
         }
-        guard let line = String(data: data, encoding: .utf8) else {
-            throw KkrpcError.decodingError
-        }
-        return line.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     
     public func write(_ message: String) async throws {

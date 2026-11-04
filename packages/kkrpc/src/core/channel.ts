@@ -37,10 +37,43 @@ import { takeTransferDescriptor } from "./transfer.ts"
 import type { Transport } from "./transport.ts"
 import { generateId } from "./utils.ts"
 
+/**
+ * The inbound request surface an `RPCChannel` accepts.
+ *
+ * A policy is a closed allow-list applied before dispatch: an operation, path
+ * or argument count outside it is answered with a `PolicyViolation` error and
+ * never reaches the exposed API. Every field is optional; an absent field keeps
+ * the historical unrestricted behaviour for that dimension.
+ */
+export interface RPCChannelPolicy {
+	/** Operations that may be served, for example `["call"]`. */
+	allowedOperations?: readonly RPCOperation[]
+	/** Exact paths that may be served, each path an array of segments. */
+	allowedPaths?: ReadonlyArray<readonly string[]>
+	/** Minimum argument count for `call` and `new` requests. */
+	minArguments?: number
+	/** Maximum argument count for `call` and `new` requests. */
+	maxArguments?: number
+	/**
+	 * Largest inbound request frame in UTF-8 bytes, measured on its re-encoded
+	 * JSON; larger frames are dropped.
+	 */
+	maxFrameBytes?: number
+	/**
+	 * Whether callback arguments and callback frames are accepted, and whether a
+	 * function argument may become a callback record. `false` closes the surface:
+	 * a callback argument envelope is refused, `cb` and `cbr` frames are ignored,
+	 * and an outgoing function argument throws instead of allocating an id.
+	 */
+	allowCallbacks?: boolean
+}
+
 /** Options used to configure an `RPCChannel`. */
 export interface RPCChannelOptions<LocalAPI extends object = object> {
 	/** Local API object to expose to the remote side. */
 	expose?: LocalAPI
+	/** Closed inbound request surface; absent keeps today's behaviour. */
+	policy?: RPCChannelPolicy
 	/** Request timeout in milliseconds. Set to `0` to disable timeouts. */
 	timeout?: number
 	/** Disable transferable forwarding even when the transport supports it. */
@@ -125,6 +158,47 @@ function isArgEnvelope(value: unknown): value is ArgEnvelope {
 		((value as { [ARG_ENVELOPE_TAG]: unknown })[ARG_ENVELOPE_TAG] === "value" ||
 			(value as { [ARG_ENVELOPE_TAG]: unknown })[ARG_ENVELOPE_TAG] === "callback")
 	)
+}
+
+// A closed policy is a byte filter before dispatch: measure the re-encoded frame
+// in UTF-8. A value that cannot be encoded is treated as unbounded, so it is
+// refused by any cap instead of escaping the check.
+function frameByteLength(message: RPCMessage): number {
+	let json: string
+	try {
+		json = JSON.stringify(message)
+	} catch {
+		return Number.POSITIVE_INFINITY
+	}
+	if (typeof json !== "string") return Number.POSITIVE_INFINITY
+	let bytes = 0
+	for (const character of json) {
+		const code = character.codePointAt(0) ?? 0
+		bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+	}
+	return bytes
+}
+
+// Paths are compared exactly, including segment boundaries; a JSON key keeps
+// `["a","b"]` distinct from `["a\u0000b"]`.
+function pathKey(path: readonly string[]): string {
+	return JSON.stringify(path)
+}
+
+// A callback argument is the marker envelope `encodeArgs` writes for a function.
+function isCallbackArgument(value: unknown): boolean {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		(value as { [ARG_ENVELOPE_TAG]: unknown })[ARG_ENVELOPE_TAG] === "callback"
+	)
+}
+
+// Raised locally when a function argument cannot be encoded under the policy.
+function callbackPolicyError(): Error {
+	const error = new Error("Callbacks are not allowed by this channel's policy")
+	error.name = "PolicyViolation"
+	return error
 }
 
 // Transports may share non-kkrpc frames; malformed frames are ignored by these guards.
@@ -315,6 +389,14 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	private unsubscribeClose?: () => void
 	private onCloseHandler?: (reason?: Error) => void
 	private onUncaughtError?: RPCChannelOptions<LocalAPI>["onUncaughtError"]
+	// Normalized `policy` allow-lists; undefined keeps the unrestricted dimension.
+	private readonly policyOperations?: Set<string>
+	private readonly policyPaths?: Set<string>
+	private readonly policyMinArguments?: number
+	private readonly policyMaxArguments?: number
+	private readonly policyMaxFrameBytes?: number
+	// `false` closes callbacks and references; undefined keeps them open.
+	private readonly policyAllowCallbacks?: boolean
 	protected pending: Map<string, PendingRequest> = new Map<string, PendingRequest>()
 	protected supportsTransfer: boolean
 	private unsubscribe: () => void
@@ -338,6 +420,16 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		this.getMetadata = options.getMetadata
 		this.onCloseHandler = options.onClose
 		this.onUncaughtError = options.onUncaughtError
+		if (options.policy?.allowedOperations) {
+			this.policyOperations = new Set(options.policy.allowedOperations)
+		}
+		if (options.policy?.allowedPaths) {
+			this.policyPaths = new Set(options.policy.allowedPaths.map(pathKey))
+		}
+		this.policyMinArguments = options.policy?.minArguments
+		this.policyMaxArguments = options.policy?.maxArguments
+		this.policyMaxFrameBytes = options.policy?.maxFrameBytes
+		this.policyAllowCallbacks = options.policy?.allowCallbacks
 		this.supportsTransfer =
 			options.enableTransfer !== false && transport.capabilities?.transfer === true
 		this.timeout = options.timeout ?? 30_000
@@ -456,7 +548,14 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		const id = generateId()
 		const transfers: Transferable[] = []
 		const message: RPCRequest = { t: "q", id, op, p: path }
-		if (args) message.a = this.encodeArgs(args, transfers)
+		if (args) {
+			try {
+				message.a = this.encodeArgs(args, transfers)
+			} catch (error) {
+				// Nothing was armed or sent: the refusal is a rejected call.
+				return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+			}
+		}
 		if (value !== NO_VALUE) message.v = this.encodeValue(value, transfers)
 		if (meta && Object.keys(meta).length > 0) message.meta = meta
 
@@ -557,11 +656,44 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	/** Dispatch one incoming protocol message by message kind. */
 	protected async handleMessage(message: RPCMessage): Promise<void> {
 		if (this.destroyed) return
+		if (message.t === "q") {
+			// Both checks are inbound-request only: they bound what this side
+			// serves, not the responses and events it is waiting for.
+			if (
+				this.policyMaxFrameBytes !== undefined &&
+				frameByteLength(message) > this.policyMaxFrameBytes
+			) {
+				return
+			}
+			if (
+				this.policyAllowCallbacks === false &&
+				isUnsupportedRPCRefRequestMessage(message)
+			) {
+				this.refuseRequest(message.id, "Remote references not allowed")
+				return
+			}
+			if (this.policyOperations && !this.policyOperations.has(message.op)) {
+				this.refuseRequest(message.id, "Operation not allowed")
+				return
+			}
+			// Checked here as well as in `handleRequest` so a subclass that routes
+			// a request itself cannot reach its handler past the policy.
+			if (isRPCRequestMessage(message)) {
+				const refusal = this.requestRefusal(message)
+				if (refusal) {
+					this.refuseRequest(message.id, refusal)
+					return
+				}
+			}
+		}
 		if (isRPCResponseMessage(message)) {
 			this.handleResponse(message.id, message.v, message.e)
 			return
 		}
 		if (isRPCCallbackMessage(message)) {
+			// A closed policy never reaches the callback registry, and a release
+			// frame never mutates it.
+			if (this.policyAllowCallbacks === false) return
 			const callback = this.callbacks.get(message.id)
 			if (callback) {
 				try {
@@ -576,11 +708,15 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 			return
 		}
 		if (isRPCCallbackReleaseMessage(message)) {
+			if (this.policyAllowCallbacks === false) return
 			for (const id of message.ids) {
 				const fn = this.callbacks.get(id)
 				this.callbacks.delete(id)
 				if (fn) this.callbackIds.delete(fn)
 			}
+			return
+		}
+		if (this.policyAllowCallbacks === false && (message.t === "sq" || message.t === "sr")) {
 			return
 		}
 		if (isUnsupportedRPCRefRequestMessage(message)) {
@@ -610,6 +746,11 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 
 	/** Execute an incoming request and post a protocol response. */
 	protected async handleRequest(message: RPCRequest): Promise<void> {
+		const refusal = this.requestRefusal(message)
+		if (refusal) {
+			this.refuseRequest(message.id, refusal)
+			return
+		}
 		const transfers: Transferable[] = []
 		try {
 			const value = await this.executeRequest(message)
@@ -619,6 +760,41 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 			if (this.destroyed) return
 			this.post({ t: "r", id: message.id, e: toRPCError(error) })
 		}
+	}
+
+	/** Answer a refused request with an error and no dispatch. */
+	private refuseRequest(id: string, reason: string): void {
+		if (this.destroyed) return
+		this.post({ t: "r", id, e: { n: "PolicyViolation", m: reason } })
+	}
+
+	/**
+	 * The reason a request is outside the policy, or `undefined` when admitted.
+	 *
+	 * A refusal names the rule only; the offending path, operation or value is
+	 * never echoed back.
+	 */
+	private requestRefusal(message: RPCRequest): string | undefined {
+		if (this.policyOperations && !this.policyOperations.has(message.op)) {
+			return "Operation not allowed"
+		}
+		if (this.policyAllowCallbacks === false) {
+			if (message.op === "ref") return "Remote references not allowed"
+			if (message.a?.some(isCallbackArgument)) return "Callbacks not allowed"
+		}
+		if (this.policyPaths && !this.policyPaths.has(pathKey(message.p))) {
+			return "Path not allowed"
+		}
+		if (message.op === "call" || message.op === "new") {
+			const count = message.a?.length ?? 0
+			if (this.policyMinArguments !== undefined && count < this.policyMinArguments) {
+				return "Too few arguments"
+			}
+			if (this.policyMaxArguments !== undefined && count > this.policyMaxArguments) {
+				return "Too many arguments"
+			}
+		}
+		return undefined
 	}
 
 	/** Run plugin hooks and invoke the local API for one incoming request. */
@@ -698,6 +874,9 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	protected encodeArgs(args: unknown[], transfers: Transferable[]): unknown[] {
 		return args.map((arg) => {
 			if (typeof arg === "function") {
+				// A closed policy refuses before an id exists, so no registry entry
+				// and no callback envelope can be created.
+				if (this.policyAllowCallbacks === false) throw callbackPolicyError()
 				const fn = arg as (...args: unknown[]) => unknown
 				// Dedup so the same function reuses one id across calls; re-register on
 				// every encode so a callback released while a re-send was in flight is
@@ -732,6 +911,9 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	// and lifecycle live in one place.
 	/** Build a local function that forwards calls to a remote callback by id. */
 	protected createCallbackFacade(id: string): (...args: unknown[]) => void {
+		// Defense in depth: a request with a callback envelope is refused before
+		// dispatch, so this path is unreachable under a closed policy.
+		if (this.policyAllowCallbacks === false) throw callbackPolicyError()
 		// Receiver-side dedup: at most one live facade per id, so decoding the same
 		// callback twice yields the identical function and no GC race can release an
 		// id whose facade is still alive.

@@ -2,13 +2,95 @@ import Foundation
 
 public typealias Handler = ([Any]) -> Any
 
+/// The request surface a ``Server`` accepts.
+///
+/// A policy is a closed allow-list applied before dispatch: an operation, path
+/// or argument count outside it is answered with a `PolicyViolation` error and
+/// never reaches the api tree. ``unrestricted`` is the default and keeps the
+/// historical behaviour, where every request is served.
+public struct ServerPolicy: Sendable, Equatable {
+    /// Operations that may be served, or `nil` for all of them.
+    public let allowedOperations: Set<String>?
+    /// Exact paths that may be served, or `nil` for any path.
+    public let allowedPaths: [[String]]?
+    /// Minimum argument count for `call` and `new`, or `nil` for no minimum.
+    public let minArguments: Int?
+    /// Maximum argument count for `call` and `new`, or `nil` for no maximum.
+    public let maxArguments: Int?
+    /// Largest inbound frame in UTF-8 bytes, checked before parsing; larger
+    /// frames are dropped without a response.
+    public let maxFrameBytes: Int?
+    /// Whether callback arguments, callback frames and remote references are
+    /// accepted. `false` closes that part of the surface.
+    public let allowCallbacks: Bool
+
+    public init(
+        allowedOperations: Set<String>? = nil,
+        allowedPaths: [[String]]? = nil,
+        minArguments: Int? = nil,
+        maxArguments: Int? = nil,
+        maxFrameBytes: Int? = nil,
+        allowCallbacks: Bool = true
+    ) {
+        self.allowedOperations = allowedOperations
+        self.allowedPaths = allowedPaths
+        self.minArguments = minArguments
+        self.maxArguments = maxArguments
+        self.maxFrameBytes = maxFrameBytes
+        self.allowCallbacks = allowCallbacks
+    }
+
+    /// Today's behaviour: every operation on every path is served.
+    public static let unrestricted = ServerPolicy()
+
+    /// The reason this request is refused, or `nil` when the policy admits it.
+    ///
+    /// Messages carry no value from the request: a refusal names the rule, never
+    /// the offending input.
+    func refusalReason(for message: [String: Any]) -> String? {
+        guard let operation = message["op"] as? String else { return "Missing operation" }
+        if !allowCallbacks {
+            if operation == "ref" { return "Remote references not allowed" }
+            if let args = message["a"] as? [Any], args.contains(where: isCallbackArgument) {
+                return "Callbacks not allowed"
+            }
+        }
+        if let allowedOperations, !allowedOperations.contains(operation) {
+            return "Operation not allowed"
+        }
+        if let allowedPaths {
+            guard let path = message["p"] as? [String], allowedPaths.contains(path) else {
+                return "Path not allowed"
+            }
+        }
+        if operation == "call" || operation == "new" {
+            let count = (message["a"] as? [Any])?.count ?? 0
+            if let minArguments, count < minArguments {
+                return "Too few arguments"
+            }
+            if let maxArguments, count > maxArguments {
+                return "Too many arguments"
+            }
+        }
+        return nil
+    }
+
+    /// Whether an argument is the callback marker envelope a closed policy refuses.
+    private func isCallbackArgument(_ value: Any) -> Bool {
+        guard let envelope = value as? [String: Any] else { return false }
+        return envelope[argEnvelopeTag] as? String == "callback"
+    }
+}
+
 public actor Server {
     private let transport: Transport
+    private let policy: ServerPolicy
     private var api: [String: Any]
     private var readTask: Task<Void, Never>?
 
-    public init(transport: Transport, api: [String: Any]) {
+    public init(transport: Transport, api: [String: Any], policy: ServerPolicy = .unrestricted) {
         self.transport = transport
+        self.policy = policy
         self.api = api
         self.readTask = Task {
             await self.readLoop()
@@ -41,9 +123,32 @@ public actor Server {
     public func accept(_ line: String) async {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // The frame cap runs before parsing, so an oversized frame costs one
+        // UTF-8 length pass and nothing more. It is dropped, not answered: a
+        // frame that large is not a request this server will ever serve.
+        if let maxFrameBytes = policy.maxFrameBytes, trimmed.utf8.count > maxFrameBytes {
+            return
+        }
         guard let message = try? decodeMessage(trimmed) else { return }
+        // A closed policy drops callback and stream frames outright: they can
+        // never answer and must never change state.
+        if !policy.allowCallbacks,
+           let tag = message["t"] as? String,
+           tag == "cb" || tag == "cbr" || tag == "sq" || tag == "sr" {
+            return
+        }
         guard message["t"] as? String == "q",
               let messageType = message["op"] as? String else { return }
+
+        if let refusal = policy.refusalReason(for: message) {
+            if let requestId = message["id"] as? String {
+                await sendError(
+                    requestId: requestId,
+                    error: KkrpcError.rpcError(name: "PolicyViolation", message: refusal)
+                )
+            }
+            return
+        }
 
         switch messageType {
         case "call":

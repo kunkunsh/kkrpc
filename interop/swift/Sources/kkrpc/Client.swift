@@ -2,6 +2,25 @@ import Foundation
 
 public typealias Callback = ([Any]) -> Void
 
+/// The outbound surface a ``Client`` uses.
+///
+/// ``unrestricted`` is the default and keeps the historical behaviour, where a
+/// function argument becomes a callback record. With `allowCallbacks: false` a
+/// function argument is refused before any callback id is created, and inbound
+/// callback frames are ignored.
+public struct ClientPolicy: Sendable, Equatable {
+    /// Whether function arguments may be encoded as callbacks and callback
+    /// frames may be dispatched. `false` closes both directions.
+    public let allowCallbacks: Bool
+
+    public init(allowCallbacks: Bool = true) {
+        self.allowCallbacks = allowCallbacks
+    }
+
+    /// Today's behaviour: callbacks are allowed.
+    public static let unrestricted = ClientPolicy()
+}
+
 public struct ResponsePayload {
     public let result: Any?
     public let error: KkrpcError?
@@ -14,15 +33,29 @@ public struct ResponsePayload {
 
 public actor Client {
     private let transport: Transport
+    private let policy: ClientPolicy
     private var pending: [String: CheckedContinuation<ResponsePayload, Never>] = [:]
     private var callbacks: [String: Callback] = [:]
     private var readTask: Task<Void, Never>?
     
-    public init(transport: Transport) {
+    public init(transport: Transport, policy: ClientPolicy = .unrestricted) {
         self.transport = transport
+        self.policy = policy
         self.readTask = Task {
             await self.readLoop()
         }
+    }
+
+    /// Registers a callback without an outgoing request, so a test can prove a
+    /// `cb` frame cannot reach the callback registry when it is closed.
+    func registerCallbackForTesting(id: String, _ callback: @escaping Callback) {
+        callbacks[id] = callback
+    }
+
+    /// The number of live callback records, so a test can prove a release frame
+    /// under a closed policy changes nothing.
+    var callbackCountForTesting: Int {
+        callbacks.count
     }
     
     deinit {
@@ -53,6 +86,14 @@ public actor Client {
         
         for arg in args {
             if let cb = arg as? Callback {
+                // A closed policy refuses before a callback id is allocated, so
+                // no registry entry and no frame can be created for it.
+                guard policy.allowCallbacks else {
+                    throw KkrpcError.rpcError(
+                        name: "PolicyViolation",
+                        message: "Callbacks are not allowed"
+                    )
+                }
                 let callbackId = generateUUID()
                 callbacks[callbackId] = cb
                 processedArgs.append([argEnvelopeTag: "callback", "id": callbackId])
@@ -132,7 +173,13 @@ public actor Client {
         case "r":
             await handleResponse(message)
         case "cb":
+            // A closed policy never reaches the callback registry.
+            guard policy.allowCallbacks else { return }
             await handleCallback(message)
+        case "cbr", "sq", "sr":
+            // Callback releases and stream frames are not part of the closed
+            // surface; they are ignored either way and must not change state.
+            return
         default:
             break
         }
