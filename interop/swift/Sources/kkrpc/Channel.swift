@@ -27,6 +27,7 @@ public actor Channel {
     private let server: Server
     private let client: Client
     private var readTask: Task<Void, Never>?
+    private var isClosed = false
 
     /// - Parameters:
     ///   - transport: the transport both halves share.
@@ -39,26 +40,27 @@ public actor Channel {
         serverPolicy: ServerPolicy = .unrestricted,
         clientPolicy: ClientPolicy = .unrestricted
     ) {
-        self.transport = transport
         // **Both halves are given a silent transport, not this one.** Each would
         // otherwise start its own read loop against the real transport, which is
         // the race this type exists to remove. They keep their *write* path,
         // because a write is unambiguous.
-        self.server = Server(
+        let server = Server(
             transport: WriteOnlyTransport(transport),
             api: api,
             policy: serverPolicy
         )
-        self.client = Client(
+        let client = Client(
             transport: WriteOnlyTransport(transport),
             policy: clientPolicy
         )
-        Task { await self.start() }
-    }
-
-    private func start() {
-        guard readTask == nil else { return }
-        readTask = Task { [transport, server, client] in
+        self.transport = transport
+        self.server = server
+        self.client = client
+        // Started here, not from a task that captures `self`: the loop must exist
+        // before the initializer returns, so `close()` always has one to cancel
+        // and a channel is never readable-but-unread. It captures only the
+        // transport and the two halves, so the channel is not kept alive by it.
+        self.readTask = Task { [transport, server, client, serverPolicy] in
             while !Task.isCancelled {
                 let read: String?
                 do {
@@ -69,10 +71,11 @@ public actor Channel {
                 // `nil` is the transport saying it is closed, and is the only
                 // way this loop ends other than cancellation.
                 guard let line = read else { break }
+                if let cap = serverPolicy.maxFrameBytes, line.utf8.count > cap { continue }
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, let message = try? decodeMessage(trimmed) else { continue }
                 if message["t"] as? String == "q" {
-                    await server.accept(trimmed)
+                    await server.accept(line)
                 } else {
                     await client.accept(trimmed)
                 }
@@ -80,9 +83,58 @@ public actor Channel {
         }
     }
 
-    /// Call the far side.
-    public func call(method: String, args: [Any] = []) async throws -> Any? {
-        try await client.call(method: method, args: args)
+    deinit {
+        readTask?.cancel()
+    }
+
+    /// Call the far side, optionally with a deadline of its own.
+    public func call(method: String, args: [Any] = [], timeout: TimeInterval? = nil) async throws -> Any? {
+        try await client.call(method: method, args: args, timeout: timeout)
+    }
+
+    /// Send an event to the far side without waiting for an answer.
+    ///
+    /// The far side registers nothing for it either, so an answer that arrives
+    /// late is ignored.
+    public func notify(method: String, args: [Any] = []) async throws {
+        try await client.notify(method: method, args: args)
+    }
+
+    // MARK: - Test seams
+
+    /// The two halves by weak reference, so a test can prove a closed channel
+    /// releases both of them.
+    struct HalfReferences {
+        weak var server: Server?
+        weak var client: Client?
+    }
+
+    func halfReferencesForTesting() -> HalfReferences {
+        HalfReferences(server: server, client: client)
+    }
+
+    func liveOperationCountForTesting() async -> Int {
+        await server.liveOperationCountForTesting
+    }
+
+    func pendingCountForTesting() async -> Int {
+        await client.pendingCountForTesting
+    }
+
+    func waitUntilIdleForTesting() async {
+        await server.waitUntilIdleForTesting()
+    }
+
+    /// Waits until both read loops a ``close()`` cancelled have ended. Test-only:
+    /// the loops are cancelled, not joined, because a transport's `read()` may
+    /// block (stdio) and joining would hang `close()`.
+    func waitForShutdownForTesting() async {
+        if let readTask {
+            await readTask.value
+        }
+        readTask = nil
+        await client.waitForReadLoopForTesting()
+        await server.waitForReadLoopForTesting()
     }
 
     public func get(path: [String]) async throws -> Any? {
@@ -93,9 +145,18 @@ public actor Channel {
         try await client.set(path: path, value: value)
     }
 
+    /// Closes both halves and the transport they share.
+    ///
+    /// The channel's read loop is cancelled, the client settles every pending
+    /// call with ``KkrpcError/transportClosed`` and drops its callbacks, the
+    /// server cancels every unfinished operation (writing no response for it),
+    /// and the transport is closed exactly once. Idempotent.
     public func close() async {
+        guard !isClosed else { return }
+        isClosed = true
         readTask?.cancel()
-        readTask = nil
+        await client.close()
+        await server.close()
         await transport.close()
     }
 }

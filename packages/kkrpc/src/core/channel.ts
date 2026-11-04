@@ -396,7 +396,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	private readonly policyMaxArguments?: number
 	private readonly policyMaxFrameBytes?: number
 	// `false` closes callbacks and references; undefined keeps them open.
-	private readonly policyAllowCallbacks?: boolean
+	protected readonly policyAllowCallbacks?: boolean
 	protected pending: Map<string, PendingRequest> = new Map<string, PendingRequest>()
 	protected supportsTransfer: boolean
 	private unsubscribe: () => void
@@ -653,9 +653,9 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		pending.reject(error instanceof Error ? error : new Error(String(error)))
 	}
 
-	/** Dispatch one incoming protocol message by message kind. */
-	protected async handleMessage(message: RPCMessage): Promise<void> {
-		if (this.destroyed) return
+	/** Check inbound admission before subclass dispatch. */
+	protected admitMessage(message: RPCMessage): boolean {
+		if (this.destroyed) return false
 		if (message.t === "q") {
 			// Both checks are inbound-request only: they bound what this side
 			// serves, not the responses and events it is waiting for.
@@ -663,29 +663,36 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 				this.policyMaxFrameBytes !== undefined &&
 				frameByteLength(message) > this.policyMaxFrameBytes
 			) {
-				return
+				return false
 			}
 			if (
 				this.policyAllowCallbacks === false &&
 				isUnsupportedRPCRefRequestMessage(message)
 			) {
 				this.refuseRequest(message.id, "Remote references not allowed")
-				return
+				return false
 			}
 			if (this.policyOperations && !this.policyOperations.has(message.op)) {
 				this.refuseRequest(message.id, "Operation not allowed")
-				return
+				return false
 			}
 			// Checked here as well as in `handleRequest` so a subclass that routes
 			// a request itself cannot reach its handler past the policy.
-			if (isRPCRequestMessage(message)) {
+			if (isRPCRequestMessage(message) || isUnsupportedRPCRefRequestMessage(message)) {
 				const refusal = this.requestRefusal(message)
 				if (refusal) {
 					this.refuseRequest(message.id, refusal)
-					return
+					return false
 				}
 			}
 		}
+		if (this.policyAllowCallbacks === false && (message.t === "sq" || message.t === "sr")) return false
+		return true
+	}
+
+	/** Dispatch one incoming protocol message by message kind. */
+	protected async handleMessage(message: RPCMessage): Promise<void> {
+		if (!this.admitMessage(message)) return
 		if (isRPCResponseMessage(message)) {
 			this.handleResponse(message.id, message.v, message.e)
 			return

@@ -51,17 +51,19 @@ describe("unrestricted channel", () => {
 	test("still serves call, set, get and new", async () => {
 		const transport = new Harness()
 		const state: { pinned: unknown } = { pinned: "original" }
-		new RPCChannel(transport, { expose: { apps: { state }, Widget } })
+		new RPCChannel(transport, { expose: { apps: { state, pinned: () => state.pinned }, Widget } })
 
 		transport.deliver({
 			t: "q",
 			id: "call-1",
 			op: "call",
-			p: ["apps", "state", "pinned"],
+			p: ["apps", "pinned"],
 			a: [],
 			v: undefined
 		})
 		await flush()
+		const called = transport.response("call-1")
+		expect(called?.t === "r" ? called.v : undefined).toBe("original")
 
 		transport.deliver({
 			t: "q",

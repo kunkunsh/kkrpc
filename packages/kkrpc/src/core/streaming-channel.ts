@@ -225,7 +225,7 @@ export class StreamingRPCChannel<
 
 	/** Route stream protocol messages before falling back to the base channel. */
 	protected override async handleMessage(message: RPCMessage): Promise<void> {
-		if (this.destroyed) return
+		if (!this.admitMessage(message)) return
 		if (isRPCStreamResponseMessage(message)) {
 			this.handleStreamResponse(message)
 			return

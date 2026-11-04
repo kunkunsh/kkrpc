@@ -63,6 +63,27 @@ private actor ScriptedTransport: Transport {
     }
 }
 
+private actor OversizedResponseTransport: Transport {
+    private let frames: AsyncStream<String>
+    private let signal: AsyncStream<String>.Continuation
+
+    init() {
+        var continuation: AsyncStream<String>.Continuation!
+        frames = AsyncStream { continuation = $0 }
+        signal = continuation
+    }
+    func read() async throws -> String? {
+        for await frame in frames { return frame }
+        return nil
+    }
+    func write(_ message: String) async throws {
+        guard let id = try decodeMessage(message)["id"] as? String else { return }
+        signal.yield(String(repeating: " ", count: 512) + jsonFrame(["t": "r", "id": id, "v": "oversized"]))
+        signal.yield(jsonFrame(["t": "r", "id": id, "v": "allowed"]))
+    }
+    func close() async { signal.finish() }
+}
+
 private func jsonFrame(_ payload: [String: Any]) -> String {
     (try? encodeMessage(payload)) ?? ""
 }
@@ -82,10 +103,6 @@ private func request(
 
 private func pageCall(id: String, argument: String) -> String {
     request(id: id, op: "call", path: ["apps", "page"], args: [argument])
-}
-
-private func trimmedByteCount(_ frame: String) -> Int {
-    frame.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
 }
 
 private let setID = "11111111-1111-1111-1111-111111111111"
@@ -242,7 +259,7 @@ final class ServerPolicyTests: XCTestCase {
     /// frame exactly at the cap is served.
     func testBridgePolicyDropsFramesOverTheByteCap() async throws {
         let cap = 512
-        let base = trimmedByteCount(pageCall(id: callID, argument: ""))
+        let base = pageCall(id: callID, argument: "").utf8.count
         XCTAssertLessThan(base, cap)
 
         let transport = RecordingTransport()
@@ -257,18 +274,51 @@ final class ServerPolicyTests: XCTestCase {
         let server = Server(transport: transport, api: api, policy: policy)
 
         let atCap = pageCall(id: callID, argument: String(repeating: "x", count: cap - base))
-        XCTAssertEqual(trimmedByteCount(atCap), cap)
+        XCTAssertEqual(atCap.utf8.count, cap)
         await server.accept(atCap)
+        await server.waitUntilIdleForTesting()
         let served = await transport.response(id: callID)
         XCTAssertEqual(served?["v"] as? String, "ok")
 
         let overCap = pageCall(id: setID, argument: String(repeating: "x", count: cap - base + 1))
-        XCTAssertEqual(trimmedByteCount(overCap), cap + 1)
+        XCTAssertEqual(overCap.utf8.count, cap + 1)
         await server.accept(overCap)
         let dropped = await transport.response(id: setID)
         let count = await transport.responseCount()
         XCTAssertNil(dropped)
         XCTAssertEqual(count, 1)
+    }
+
+    func testPaddedFramesAreDroppedByServerAndChannel() async throws {
+        let frame = pageCall(id: callID, argument: "x")
+        let padded = String(repeating: " ", count: 200) + frame
+        let cap = frame.utf8.count + 1
+        let api: [String: Any] = ["apps": ["page": { (_: [Any]) -> Any in "ok" } as Handler]]
+        let direct = RecordingTransport()
+        let server = Server(transport: direct, api: api, policy: ServerPolicy(maxFrameBytes: cap))
+        await server.accept(padded)
+        await server.waitUntilIdleForTesting()
+        let directCount = await direct.responseCount()
+        XCTAssertEqual(directCount, 0)
+        await server.close()
+
+        let next = pageCall(id: setID, argument: "x")
+        let transport = ScriptedTransport(frames: [padded, next])
+        let channel = Channel(transport: transport, api: api, serverPolicy: ServerPolicy(maxFrameBytes: cap))
+        await transport.waitForWrites(1)
+        await channel.waitUntilIdleForTesting()
+        let rejected = await transport.response(id: callID)
+        let served = await transport.response(id: setID)
+        XCTAssertNil(rejected)
+        XCTAssertEqual(served?["v"] as? String, "ok")
+        await channel.close()
+    }
+
+    func testChannelDropsOversizedResponseBeforeDispatch() async throws {
+        let channel = Channel(transport: OversizedResponseTransport(), serverPolicy: ServerPolicy(maxFrameBytes: 256))
+        let result = try await withTimeout(2) { try await channel.call(method: "example") }
+        XCTAssertEqual(result as? String, "allowed")
+        await channel.close()
     }
 
     /// The policy travels through `Channel.init(serverPolicy:)` to the server it

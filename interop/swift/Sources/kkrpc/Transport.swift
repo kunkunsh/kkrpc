@@ -72,28 +72,33 @@ private final class StdioLineBuffer {
         guard let raw = String(data: data, encoding: .utf8) else {
             throw KkrpcError.decodingError
         }
-        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return line.isEmpty ? nil : line
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
     }
 }
 
 public struct StdioTransport: Transport {
-    private let input: FileHandle
+    private let readChunk: () -> Data
     private let output: FileHandle
     private let lock = NSLock()
     private let lines = StdioLineBuffer()
     
     public init(input: FileHandle = .standardInput, output: FileHandle = .standardOutput) {
-        self.input = input
+        self.readChunk = { input.availableData }
         self.output = output
     }
     
+    init(readChunk: @escaping () -> Data, output: FileHandle = .standardOutput) {
+        self.readChunk = readChunk
+        self.output = output
+    }
+
     public func read() async throws -> String? {
         while true {
             if let line = try lines.nextLine() {
                 return line
             }
-            let data = input.availableData
+            let data = readChunk()
             if data.isEmpty {
                 return try lines.finish()
             }

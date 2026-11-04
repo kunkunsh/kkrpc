@@ -35,8 +35,10 @@ public actor Client {
     private let transport: Transport
     private let policy: ClientPolicy
     private var pending: [String: CheckedContinuation<ResponsePayload, Never>] = [:]
+    private var timers: [String: Task<Void, Never>] = [:]
     private var callbacks: [String: Callback] = [:]
     private var readTask: Task<Void, Never>?
+    private var isClosed = false
     
     public init(transport: Transport, policy: ClientPolicy = .unrestricted) {
         self.transport = transport
@@ -57,13 +59,28 @@ public actor Client {
     var callbackCountForTesting: Int {
         callbacks.count
     }
+
+    /// The number of calls waiting for an answer, so a test can prove an event
+    /// write registers none.
+    var pendingCountForTesting: Int {
+        pending.count
+    }
     
     deinit {
         readTask?.cancel()
+        for timer in timers.values {
+            timer.cancel()
+        }
     }
     
-    public func call(method: String, args: [Any] = []) async throws -> Any? {
-        return try await sendRequest(op: "call", args: args, path: method.split(separator: ".").map(String.init), value: nil)
+    public func call(method: String, args: [Any] = [], timeout: TimeInterval? = nil) async throws -> Any? {
+        return try await sendRequest(
+            op: "call",
+            args: args,
+            path: method.split(separator: ".").map(String.init),
+            value: nil,
+            timeout: timeout
+        )
     }
     
     public func get(path: [String]) async throws -> Any? {
@@ -73,17 +90,34 @@ public actor Client {
     public func set(path: [String], value: Any) async throws -> Any? {
         return try await sendRequest(op: "set", args: [], path: path, value: value)
     }
-    
-    private func sendRequest(
-        op: String,
-        args: [Any],
-        path: [String],
-        value: Any?
-    ) async throws -> Any? {
-        let requestId = generateUUID()
-        
-        var processedArgs: [Any] = []
-        
+
+    /// Writes a request and registers no pending entry.
+    ///
+    /// This is the event direction: the far side answers nothing, so an answer
+    /// that does arrive later is ignored because no continuation is waiting for
+    /// it. Argument encoding, including the callback policy, is the same as for
+    /// ``call(method:args:timeout:)``.
+    public func notify(method: String, args: [Any] = []) async throws {
+        guard !isClosed else {
+            throw KkrpcError.transportClosed
+        }
+        let processedArgs = try encodeArguments(args)
+        var payload: [String: Any] = [
+            "t": "q",
+            "id": generateUUID(),
+            "op": "call",
+            "p": method.split(separator: ".").map(String.init)
+        ]
+        if !processedArgs.isEmpty {
+            payload["a"] = processedArgs
+        }
+        let message = try encodeMessage(payload)
+        try await transport.write(message)
+    }
+
+    /// Encodes arguments, allocating a callback id only when the policy allows it.
+    private func encodeArguments(_ args: [Any]) throws -> [Any] {
+        var processed: [Any] = []
         for arg in args {
             if let cb = arg as? Callback {
                 // A closed policy refuses before a callback id is allocated, so
@@ -96,11 +130,26 @@ public actor Client {
                 }
                 let callbackId = generateUUID()
                 callbacks[callbackId] = cb
-                processedArgs.append([argEnvelopeTag: "callback", "id": callbackId])
+                processed.append([argEnvelopeTag: "callback", "id": callbackId])
             } else {
-                processedArgs.append(arg)
+                processed.append(arg)
             }
         }
+        return processed
+    }
+    
+    private func sendRequest(
+        op: String,
+        args: [Any],
+        path: [String],
+        value: Any?,
+        timeout: TimeInterval? = nil
+    ) async throws -> Any? {
+        guard !isClosed else {
+            throw KkrpcError.transportClosed
+        }
+        let requestId = generateUUID()
+        let processedArgs = try encodeArguments(args)
         
         var payload: [String: Any] = [
             "t": "q",
@@ -121,6 +170,18 @@ public actor Client {
         
         let response = await withCheckedContinuation { continuation in
             pending[requestId] = continuation
+            // The timer is registered in the same actor turn as the pending
+            // entry, so a fast answer can never race a late registration.
+            if let timeout = timeout, timeout > 0 {
+                timers[requestId] = Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                    await self?.expireCall(requestId: requestId)
+                }
+            }
             Task {
                 do {
                     try await transport.write(message)
@@ -135,10 +196,24 @@ public actor Client {
         return response.result
     }
 
+    /// Settles a call whose own deadline passed, and removes it from the table.
+    private func expireCall(requestId: String) {
+        timers.removeValue(forKey: requestId)
+        guard let continuation = pending.removeValue(forKey: requestId) else {
+            return
+        }
+        continuation.resume(
+            returning: ResponsePayload(
+                error: KkrpcError.rpcError(name: "Timeout", message: "Operation timed out")
+            )
+        )
+    }
+
     private func handleWriteFailure(requestId: String, error: Error) {
         guard let continuation = pending.removeValue(forKey: requestId) else {
             return
         }
+        timers.removeValue(forKey: requestId)?.cancel()
         let rpcError = error as? KkrpcError
             ?? KkrpcError.rpcError(name: "Error", message: String(describing: error))
         continuation.resume(returning: ResponsePayload(error: rpcError))
@@ -190,6 +265,7 @@ public actor Client {
               let continuation = pending.removeValue(forKey: requestId) else {
             return
         }
+        timers.removeValue(forKey: requestId)?.cancel()
         
         if let errorValue = message["e"] {
             let error = decodeError(errorValue)
@@ -209,8 +285,38 @@ public actor Client {
         callback(args)
     }
     
+    /// Closes the client.
+    ///
+    /// Cancels the read loop and every per-call timer, settles each pending call
+    /// with ``KkrpcError/transportClosed``, drops the callback records, and
+    /// closes the transport. Idempotent: a second call does nothing.
     public func close() async {
+        guard !isClosed else { return }
+        isClosed = true
         readTask?.cancel()
+        for timer in timers.values {
+            timer.cancel()
+        }
+        timers.removeAll()
+        let waiting = pending
+        pending.removeAll()
+        callbacks.removeAll()
+        for continuation in waiting.values {
+            continuation.resume(returning: ResponsePayload(error: KkrpcError.transportClosed))
+        }
         await transport.close()
+    }
+
+    /// Waits for the read loop a ``close()`` cancelled to end. Test-only.
+    ///
+    /// ``close()`` cancels the loop instead of joining it, because a transport's
+    /// `read()` may block (stdio) and joining would hang the caller. The half is
+    /// released once the loop returns; this seam lets a test await exactly that
+    /// without polling.
+    func waitForReadLoopForTesting() async {
+        if let readTask {
+            await readTask.value
+        }
+        readTask = nil
     }
 }

@@ -152,6 +152,7 @@ export class RemoteReferenceRPCChannel<
 	protected override async handleMessage(message: RPCMessage): Promise<void> {
 		if (this.destroyed) return
 		if (isRPCRefRequestMessage(message)) {
+			if (!this.admitMessage(message)) return
 			await this.handleRequest(message)
 			return
 		}
@@ -374,6 +375,7 @@ export class RemoteReferenceRPCChannel<
 		state: RewriteState = this.createRewriteState()
 	): unknown {
 		if (isRemoteRefEnvelope(value)) {
+			if (this.policyAllowCallbacks === false) throw new RPCEncodeError("Remote references not allowed")
 			state.changed = true
 			const localRef = this.localRefs.get(value.id)
 			if (localRef) {
@@ -557,7 +559,7 @@ export class RemoteReferenceRPCChannel<
 		state: RewriteState,
 		receiver?: unknown
 	): RemoteRefEnvelope {
-		if (!this.supportsRemoteRefs) {
+		if (!this.supportsRemoteRefs || this.policyAllowCallbacks === false) {
 			throw new RPCEncodeError("RPC channel does not support remote references")
 		}
 		const record = getRemoteProxyRecord(value)

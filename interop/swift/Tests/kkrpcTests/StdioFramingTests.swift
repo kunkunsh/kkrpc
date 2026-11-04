@@ -139,18 +139,19 @@ final class StdioFramingTests: XCTestCase {
     /// A frame larger than one chunk, delivered one byte at a time, is still
     /// one frame.
     func testFrameDeliveredInSingleByteChunksIsOneFrame() async throws {
-        let harness = StdioPipeHarness()
-        let frame = "{\"op\":\"call\"}\n"
-        for character in frame.dropLast() {
-            try harness.feed(String(character))
-        }
-        try harness.feed("\n")
-        try harness.finishInput()
-
-        let frameRead = try await harness.read()
-        let end = try await harness.read()
-        XCTAssertEqual(frameRead, "{\"op\":\"call\"}")
+        let bytes = Array("{\"text\":\"é\"}\n".utf8)
+        var offset = 0
+        let transport = StdioTransport(readChunk: {
+            guard offset < bytes.count else { return Data() }
+            defer { offset += 1 }
+            return Data([bytes[offset]])
+        })
+        let frameRead = try await transport.read()
+        let end = try await transport.read()
+        XCTAssertEqual(frameRead, "{\"text\":\"é\"}")
         XCTAssertNil(end)
+        XCTAssertEqual(offset, bytes.count)
+
     }
 
     // MARK: - Line hygiene

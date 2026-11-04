@@ -2,6 +2,23 @@ import Foundation
 
 public typealias Handler = ([Any]) -> Any
 
+/// A handler that may suspend, and therefore must not hold the server's read
+/// loop. Accepted in the api tree next to ``Handler``.
+public typealias AsyncHandler = @Sendable ([Any]) async throws -> Any
+
+/// A result whose response is written only if `admit` still holds at dispatch
+/// time. The closure is the per-reply fence: it runs on the main actor in the
+/// same turn the delivery transport dispatches the frame.
+public struct AdmittedResult: @unchecked Sendable {
+    public let value: Any
+    public let admit: @MainActor () -> Bool
+
+    public init(value: Any, admit: @escaping @MainActor () -> Bool) {
+        self.value = value
+        self.admit = admit
+    }
+}
+
 /// The request surface a ``Server`` accepts.
 ///
 /// A policy is a closed allow-list applied before dispatch: an operation, path
@@ -23,6 +40,12 @@ public struct ServerPolicy: Sendable, Equatable {
     /// Whether callback arguments, callback frames and remote references are
     /// accepted. `false` closes that part of the surface.
     public let allowCallbacks: Bool
+    /// Largest number of unfinished asynchronous operations, or `nil` for no
+    /// bound. A request beyond it is answered `Busy`.
+    public let maxInFlight: Int?
+    /// Seconds an asynchronous operation may run before it is cancelled and
+    /// answered `Timeout`, or `nil` for no timeout.
+    public let callTimeout: TimeInterval?
 
     public init(
         allowedOperations: Set<String>? = nil,
@@ -30,7 +53,9 @@ public struct ServerPolicy: Sendable, Equatable {
         minArguments: Int? = nil,
         maxArguments: Int? = nil,
         maxFrameBytes: Int? = nil,
-        allowCallbacks: Bool = true
+        allowCallbacks: Bool = true,
+        maxInFlight: Int? = nil,
+        callTimeout: TimeInterval? = nil
     ) {
         self.allowedOperations = allowedOperations
         self.allowedPaths = allowedPaths
@@ -38,6 +63,8 @@ public struct ServerPolicy: Sendable, Equatable {
         self.maxArguments = maxArguments
         self.maxFrameBytes = maxFrameBytes
         self.allowCallbacks = allowCallbacks
+        self.maxInFlight = maxInFlight
+        self.callTimeout = callTimeout
     }
 
     /// Today's behaviour: every operation on every path is served.
@@ -88,6 +115,22 @@ public actor Server {
     private var api: [String: Any]
     private var readTask: Task<Void, Never>?
 
+    /// One unfinished asynchronous operation.
+    ///
+    /// The entry is created before its handler task can run and removed only by
+    /// that task's own completion: a timeout answer or ``close()`` marks it
+    /// responded and cancels it, but the slot stays live (and counts against
+    /// `maxInFlight`) until the handler has actually returned or thrown.
+    private struct LiveOperation {
+        let token: UUID
+        let handler: Task<Void, Never>
+        let timer: Task<Void, Never>?
+        var responded: Bool
+    }
+
+    private var inFlight: [String: LiveOperation] = [:]
+    private var isClosed = false
+
     public init(transport: Transport, api: [String: Any], policy: ServerPolicy = .unrestricted) {
         self.transport = transport
         self.policy = policy
@@ -99,6 +142,10 @@ public actor Server {
 
     deinit {
         readTask?.cancel()
+        for live in inFlight.values {
+            live.handler.cancel()
+            live.timer?.cancel()
+        }
     }
 
     private func readLoop() async {
@@ -121,15 +168,14 @@ public actor Server {
     /// race for every frame. Safe to call directly: a frame that is not a
     /// request is ignored here, exactly as the loop above ignores it.
     public func accept(_ line: String) async {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
         // The frame cap runs before parsing, so an oversized frame costs one
         // UTF-8 length pass and nothing more. It is dropped, not answered: a
         // frame that large is not a request this server will ever serve.
-        if let maxFrameBytes = policy.maxFrameBytes, trimmed.utf8.count > maxFrameBytes {
+        if let maxFrameBytes = policy.maxFrameBytes, line.utf8.count > maxFrameBytes {
             return
         }
-        guard let message = try? decodeMessage(trimmed) else { return }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let message = try? decodeMessage(trimmed) else { return }
         // A closed policy drops callback and stream frames outright: they can
         // never answer and must never change state.
         if !policy.allowCallbacks,
@@ -241,6 +287,23 @@ public actor Server {
         guard let message = try? encodeMessage(payload) else { return }
         try? await transport.write(message)
     }
+
+    /// Writes a handler's result, honouring the per-reply admission fence an
+    /// ``AdmittedResult`` carries. The fence runs inside the delivery transport's
+    /// dispatch turn, not here.
+    private func sendResult(requestId: String, result: Any) async {
+        guard let admitted = result as? AdmittedResult else {
+            await sendResponse(requestId: requestId, result: result)
+            return
+        }
+        let payload: [String: Any] = [
+            "t": "r",
+            "id": requestId,
+            "v": admitted.value
+        ]
+        guard let message = try? encodeMessage(payload) else { return }
+        try? await transport.writeAdmitted(message, admit: admitted.admit)
+    }
     
     private func sendError(requestId: String, error: Error) async {
         let errorMessage: String
@@ -269,24 +332,6 @@ public actor Server {
         ]
         guard let message = try? encodeMessage(payload) else { return }
         try? await transport.write(message)
-    }
-    
-    private func handleRequest(_ message: [String: Any]) async {
-        guard let requestId = message["id"] as? String else { return }
-        let argsRaw = message["a"] as? [Any] ?? []
-        
-        let path = message["p"] as? [String] ?? []
-        
-        do {
-            let resolved = try resolvePath(path)
-            guard let callable = resolved as? Handler else {
-                throw KkrpcError.rpcError(name: "TypeError", message: "Method not callable")
-            }
-            let result = callable(convertInboundArgs(args: argsRaw, requestId: requestId))
-            await sendResponse(requestId: requestId, result: result)
-        } catch {
-            await sendError(requestId: requestId, error: error)
-        }
     }
     
     private func handleGet(_ message: [String: Any]) async {
@@ -325,26 +370,185 @@ public actor Server {
         }
     }
     
-    private func handleConstruct(_ message: [String: Any]) async {
+    private func handleRequest(_ message: [String: Any]) async {
+        await dispatch(message, notCallable: "Method not callable")
+    }
+
+    /// Dispatch a `call` or `new`.
+    ///
+    /// A synchronous ``Handler`` keeps today's inline path: it has no suspension
+    /// point, so it cannot hold the read loop. An ``AsyncHandler`` is started as
+    /// an operation recorded here, so the read loop moves on while it awaits.
+    private func dispatch(_ message: [String: Any], notCallable: String) async {
         guard let requestId = message["id"] as? String else { return }
+
+        // The duplicate check precedes everything else, including the
+        // concurrency bound: a repeated live id is discarded silently (no task,
+        // no response, no slot). Answering it would settle the original caller's
+        // pending call on the wrong frame, and a legitimate client never repeats
+        // a live id because ids come from `crypto.randomUUID()`.
+        if inFlight[requestId] != nil { return }
+
+        if let maxInFlight = policy.maxInFlight, inFlight.count >= maxInFlight {
+            await sendError(
+                requestId: requestId,
+                error: KkrpcError.rpcError(name: "Busy", message: "Too many concurrent operations")
+            )
+            return
+        }
+
         let argsRaw = message["a"] as? [Any] ?? []
-        
         let path = message["p"] as? [String] ?? []
-        
+
         do {
             let resolved = try resolvePath(path)
-            guard let constructor = resolved as? Handler else {
-                throw KkrpcError.rpcError(name: "TypeError", message: "Constructor not callable")
+            if let asyncHandler = resolved as? AsyncHandler {
+                startOperation(
+                    requestId: requestId,
+                    handler: asyncHandler,
+                    args: convertInboundArgs(args: argsRaw, requestId: requestId)
+                )
+                return
             }
-            let result = constructor(convertInboundArgs(args: argsRaw, requestId: requestId))
-            await sendResponse(requestId: requestId, result: result)
+            guard let callable = resolved as? Handler else {
+                throw KkrpcError.rpcError(name: "TypeError", message: notCallable)
+            }
+            let result = callable(convertInboundArgs(args: argsRaw, requestId: requestId))
+            await sendResult(requestId: requestId, result: result)
         } catch {
             await sendError(requestId: requestId, error: error)
         }
     }
+
+    /// Records an operation and starts its handler. Synchronous on the actor: the
+    /// entry exists before the task can run, because an inheriting `Task` only
+    /// starts when this actor turn ends.
+    private func startOperation(requestId: String, handler: @escaping AsyncHandler, args: [Any]) {
+        let token = UUID()
+        let handlerTask = Task { [weak self] in
+            // Hold the server for the duration of the handler: the entry in
+            // `inFlight` is removed by this task's own completion.
+            guard let server = self else { return }
+            await server.runOperation(
+                requestId: requestId,
+                token: token,
+                handler: handler,
+                args: args
+            )
+        }
+        let timeoutSeconds = policy.callTimeout
+        let timer = timeoutSeconds.map { seconds in
+            Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                } catch {
+                    return
+                }
+                await self?.fireTimeout(requestId: requestId, token: token)
+            }
+        }
+        inFlight[requestId] = LiveOperation(
+            token: token,
+            handler: handlerTask,
+            timer: timer,
+            responded: false
+        )
+    }
+
+    private func runOperation(
+        requestId: String,
+        token: UUID,
+        handler: AsyncHandler,
+        args: [Any]
+    ) async {
+        let outcome: Result<Any, Error>
+        do {
+            outcome = .success(try await handler(args))
+        } catch {
+            outcome = .failure(error)
+        }
+        await finishOperation(requestId: requestId, token: token, outcome: outcome)
+    }
+
+    /// The only place an operation leaves the table: its own completion. A
+    /// timeout answer or ``close()`` sets `responded`, which suppresses the
+    /// response without releasing the slot early.
+    private func finishOperation(
+        requestId: String,
+        token: UUID,
+        outcome: Result<Any, Error>
+    ) async {
+        guard let live = inFlight[requestId], live.token == token else { return }
+        inFlight.removeValue(forKey: requestId)
+        live.timer?.cancel()
+        guard !live.responded else { return }
+        switch outcome {
+        case .success(let value):
+            await sendResult(requestId: requestId, result: value)
+        case .failure(let error):
+            await sendError(requestId: requestId, error: error)
+        }
+    }
+
+    private func fireTimeout(requestId: String, token: UUID) async {
+        guard var live = inFlight[requestId],
+              live.token == token,
+              !live.responded else { return }
+        live.responded = true
+        inFlight[requestId] = live
+        live.handler.cancel()
+        await sendError(
+            requestId: requestId,
+            error: KkrpcError.rpcError(name: "Timeout", message: "Operation timed out")
+        )
+    }
+
+    private func handleConstruct(_ message: [String: Any]) async {
+        await dispatch(message, notCallable: "Constructor not callable")
+    }
     
+    /// The number of unfinished asynchronous operations. Test-only, and named
+    /// so: the slot accounting is the behaviour worth asserting and there is no
+    /// other way to observe it.
+    var liveOperationCountForTesting: Int { inFlight.count }
+
+    /// Waits until every operation started before the call has finished, so a
+    /// test can observe completion without polling.
+    func waitUntilIdleForTesting() async {
+        let tasks = inFlight.values.map(\.handler)
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    /// Closes the server: cancels the read loop and every unfinished operation,
+    /// and closes the transport. An operation keeps its slot until its handler
+    /// actually returns, but its response is suppressed from here on. Idempotent.
     public func close() async {
+        guard !isClosed else { return }
+        isClosed = true
         readTask?.cancel()
+        // Cancel every unfinished operation and suppress its response. The
+        // entries stay until their handlers return: a handler that ignores
+        // cancellation keeps its slot (and `maxInFlight` accounting) until then.
+        for requestId in Array(inFlight.keys) {
+            guard var live = inFlight[requestId] else { continue }
+            live.responded = true
+            inFlight[requestId] = live
+            live.handler.cancel()
+            live.timer?.cancel()
+        }
         await transport.close()
+    }
+
+    /// Waits for the read loop a ``close()`` cancelled to end. Test-only.
+    ///
+    /// ``close()`` cancels the loop instead of joining it, because a transport's
+    /// `read()` may block (stdio) and joining would hang the caller.
+    func waitForReadLoopForTesting() async {
+        if let readTask {
+            await readTask.value
+        }
+        readTask = nil
     }
 }
