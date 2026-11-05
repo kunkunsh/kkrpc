@@ -78,6 +78,9 @@ public actor Channel {
                 // `nil` is the transport saying it is closed, and is the only
                 // way this loop ends other than cancellation.
                 guard let line = read else { break }
+                // A read that was already in flight when close() cancelled this
+                // loop may still return a frame: drop it.
+                if Task.isCancelled { break }
                 if let cap = serverPolicy.maxFrameBytes, line.utf8.count > cap { continue }
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, let message = try? decodeMessage(trimmed) else { continue }

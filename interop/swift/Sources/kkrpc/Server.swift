@@ -168,6 +168,9 @@ public actor Server {
     /// race for every frame. Safe to call directly: a frame that is not a
     /// request is ignored here, exactly as the loop above ignores it.
     public func accept(_ line: String) async {
+        // A closed server serves nothing: a frame a read loop was already
+        // holding when `close()` ran must not reach a handler or the wire.
+        if isClosed { return }
         // The frame cap runs before parsing, so an oversized frame costs one
         // UTF-8 length pass and nothing more. It is dropped, not answered: a
         // frame that large is not a request this server will ever serve.
@@ -185,6 +188,11 @@ public actor Server {
         }
         guard message["t"] as? String == "q",
               let messageType = message["op"] as? String else { return }
+
+        // A repeated live id is discarded silently before any policy answer:
+        // replying (even PolicyViolation) would settle the original caller's
+        // pending call on the wrong frame.
+        if let requestId = message["id"] as? String, inFlight[requestId] != nil { return }
 
         if let refusal = policy.refusalReason(for: message) {
             if let requestId = message["id"] as? String {
