@@ -34,23 +34,30 @@ public actor Channel {
     ///   - api: what the far side may call, in ``Server``'s `[String: Any]` tree.
     ///   - serverPolicy: the request surface the serving half accepts.
     ///   - clientPolicy: the outbound and callback surface the calling half uses.
+    ///   - admit: a binding-level fence. When set, every frame either half writes
+    ///     (replies, error frames, timeout answers, notifications, requests) is
+    ///     dispatched through `writeAdmitted` and evaluated on the main actor
+    ///     right before dispatch; an ``AdmittedResult`` reply needs both this and
+    ///     its own fence. A failed fence drops the frame silently. `nil` leaves
+    ///     the plain write path untouched.
     public init(
         transport: Transport,
         api: [String: Any] = [:],
         serverPolicy: ServerPolicy = .unrestricted,
-        clientPolicy: ClientPolicy = .unrestricted
+        clientPolicy: ClientPolicy = .unrestricted,
+        admit: (@MainActor () -> Bool)? = nil
     ) {
         // **Both halves are given a silent transport, not this one.** Each would
         // otherwise start its own read loop against the real transport, which is
         // the race this type exists to remove. They keep their *write* path,
         // because a write is unambiguous.
         let server = Server(
-            transport: WriteOnlyTransport(transport),
+            transport: WriteOnlyTransport(transport, admit: admit),
             api: api,
             policy: serverPolicy
         )
         let client = Client(
-            transport: WriteOnlyTransport(transport),
+            transport: WriteOnlyTransport(transport, admit: admit),
             policy: clientPolicy
         )
         self.transport = transport
@@ -168,9 +175,11 @@ public actor Channel {
 /// because `nil` means *closed* to both loops and would end them immediately.
 struct WriteOnlyTransport: Transport {
     private let inner: Transport
+    private let bindingAdmit: (@MainActor () -> Bool)?
 
-    init(_ inner: Transport) {
+    init(_ inner: Transport, admit: (@MainActor () -> Bool)? = nil) {
         self.inner = inner
+        self.bindingAdmit = admit
     }
 
     func read() async throws -> String? {
@@ -182,11 +191,20 @@ struct WriteOnlyTransport: Transport {
     }
 
     func write(_ message: String) async throws {
-        try await inner.write(message)
+        if let bindingAdmit {
+            try await inner.writeAdmitted(message, admit: bindingAdmit)
+        } else {
+            try await inner.write(message)
+        }
     }
 
     func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws {
-        try await inner.writeAdmitted(message, admit: admit)
+        if let bindingAdmit {
+            // Both fences run in the same main-actor turn, right before dispatch.
+            try await inner.writeAdmitted(message, admit: { bindingAdmit() && admit() })
+        } else {
+            try await inner.writeAdmitted(message, admit: admit)
+        }
     }
 
     func close() async {
