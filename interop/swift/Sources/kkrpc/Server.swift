@@ -43,6 +43,11 @@ public struct ServerPolicy: Sendable, Equatable {
     /// Largest number of unfinished asynchronous operations, or `nil` for no
     /// bound. A request beyond it is answered `Busy`.
     public let maxInFlight: Int?
+    /// Additional slots reserved for calls on `controlPaths`. With zero slots,
+    /// admission is identical to the ordinary `maxInFlight` policy.
+    public let reservedControlSlots: Int
+    /// Exact method paths allowed to use the additional control slots.
+    public let controlPaths: [[String]]
     /// Seconds an asynchronous operation may run before it is cancelled and
     /// answered `Timeout`, or `nil` for no timeout.
     public let callTimeout: TimeInterval?
@@ -55,6 +60,8 @@ public struct ServerPolicy: Sendable, Equatable {
         maxFrameBytes: Int? = nil,
         allowCallbacks: Bool = true,
         maxInFlight: Int? = nil,
+        reservedControlSlots: Int = 0,
+        controlPaths: [[String]] = [],
         callTimeout: TimeInterval? = nil
     ) {
         self.allowedOperations = allowedOperations
@@ -64,6 +71,8 @@ public struct ServerPolicy: Sendable, Equatable {
         self.maxFrameBytes = maxFrameBytes
         self.allowCallbacks = allowCallbacks
         self.maxInFlight = maxInFlight
+        self.reservedControlSlots = max(0, reservedControlSlots)
+        self.controlPaths = controlPaths
         self.callTimeout = callTimeout
     }
 
@@ -397,7 +406,10 @@ public actor Server {
         // a live id because ids come from `crypto.randomUUID()`.
         if inFlight[requestId] != nil { return }
 
-        if let maxInFlight = policy.maxInFlight, inFlight.count >= maxInFlight {
+        let path = message["p"] as? [String] ?? []
+        let isControl = message["op"] as? String == "call" && policy.controlPaths.contains(path)
+        if let maxInFlight = policy.maxInFlight, inFlight.count >= maxInFlight,
+           !isControl || inFlight.count - maxInFlight >= policy.reservedControlSlots {
             await sendError(
                 requestId: requestId,
                 error: KkrpcError.rpcError(name: "Busy", message: "Too many concurrent operations")
@@ -406,7 +418,6 @@ public actor Server {
         }
 
         let argsRaw = message["a"] as? [Any] ?? []
-        let path = message["p"] as? [String] ?? []
 
         do {
             let resolved = try resolvePath(path)

@@ -555,6 +555,48 @@ final class AsyncHandlerTests: XCTestCase {
         XCTAssertEqual(checksAfter, 2)
     }
 
+    /// Eight ordinary calls cannot consume two additional, path-scoped control slots.
+    func testReservedControlSlotsRemainAvailableAtSaturation() async throws {
+        let gate = Gate()
+        let entered = AsyncCounter()
+        let transport = RecordingTransport()
+        let slow: AsyncHandler = { _ in
+            entered.increment()
+            await gate.wait()
+            return "done"
+        }
+        let server = Server(
+            transport: transport,
+            api: ["quickLook": ["start": slow, "cancel": slow, "status": slow]],
+            policy: ServerPolicy(maxInFlight: 8, reservedControlSlots: 2,
+                                 controlPaths: [["quickLook", "cancel"], ["quickLook", "status"]])
+        )
+        defer { gate.open() }
+        for i in 0..<8 {
+            await server.accept(request(id: "00000000-0000-4000-8000-00000000000\(i)", path: ["quickLook", "start"]))
+        }
+        await bounded("eight ordinary handlers") { await entered.wait(for: 8) }
+        let ordinary = "10000000-0000-4000-8000-000000000001"
+        await server.accept(request(id: ordinary, path: ["quickLook", "start"]))
+        await bounded("ordinary rejection") { await transport.waitForWrites(1) }
+        let ordinaryResult = await transport.response(id: ordinary)
+        XCTAssertEqual(errorName(ordinaryResult), "Busy")
+
+        await server.accept(request(id: "20000000-0000-4000-8000-000000000001", path: ["quickLook", "cancel"]))
+        await server.accept(request(id: "20000000-0000-4000-8000-000000000002", path: ["quickLook", "status"]))
+        await bounded("two control handlers") { await entered.wait(for: 10) }
+        let live = await server.liveOperationCountForTesting
+        XCTAssertEqual(live, 10)
+        let eleventh = "30000000-0000-4000-8000-000000000001"
+        await server.accept(request(id: eleventh, path: ["quickLook", "start"]))
+        await bounded("eleventh rejection") { await transport.waitForWrites(2) }
+        let eleventhResult = await transport.response(id: eleventh)
+        XCTAssertEqual(errorName(eleventhResult), "Busy")
+        gate.open()
+        await bounded("all admitted responses") { await transport.waitForWrites(12) }
+        await server.waitUntilIdleForTesting()
+    }
+
     /// The ninth live operation gets `Busy`; the first eight are still answered.
     func testNinthLiveCallGetsBusy() async throws {
         let gate = Gate()
