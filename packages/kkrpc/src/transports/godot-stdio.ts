@@ -11,9 +11,10 @@ import type { Transport } from "../core/transport.ts"
 
 /** Minimal Godot APIs used by {@link godotStdioTransport}. */
 export interface GodotStdioBinding {
+	PackedByteArray: new (bytes: number[]) => GodotPackedByteArray
 	OS: {
-		/** Read one UTF-8 line from stdin. This blocks until input is available. */
-		read_string_from_stdin(bufferSize?: number): string
+		/** Read raw stdin bytes, blocking until input is available or stdin closes. */
+		read_buffer_from_stdin(bufferSize: number): GodotPackedByteArray
 	}
 	/** Print one line to process stdout. */
 	print(value: string): void
@@ -21,8 +22,10 @@ export interface GodotStdioBinding {
 
 /** Options for the GodotJS JSON-line stdio transport. */
 export interface GodotStdioTransportOptions {
-	/** Observe stdin lines that are not valid RPC frames. */
+	/** Observe invalid stdin frames. An oversized frame is reported as an empty string and a RangeError. */
 	onInvalidFrame?(frame: string, error?: unknown): void
+	/** Maximum bytes in an input frame, excluding LF. Defaults to 1 MiB. */
+	maxFrameBytes?: number
 	/** Explicit binding for embedded runtimes and tests. Defaults to `require("godot")`. */
 	godot?: GodotStdioBinding
 	/** Schedule the next blocking read. Defaults to `setTimeout(callback, 0)`. */
@@ -118,10 +121,11 @@ function isLikelyRpcFrame(wire: string): boolean {
 /**
  * Create a JSON-line stdio transport for a dedicated GodotJS RPC process.
  *
- * Godot's stdin API blocks the current script thread. The transport schedules
- * each subsequent read as a new task so async RPC handlers and callbacks can run
- * between frames. It is intended for headless/exported worker processes, not a
- * real-time game loop. Closing the parent stdin releases a blocked read.
+ * Godot's stdin API blocks the script thread. Scheduling between frames gives
+ * pending microtasks a chance to run, but timers and asynchronous I/O can stall
+ * while stdin is open and idle. Use only in a dedicated headless/exported worker
+ * and do not rely on those handlers to complete without further input.
+ * Closing the parent stdin releases a blocked read.
  */
 export function godotStdioTransport(
 	options: GodotStdioTransportOptions = {}
@@ -129,11 +133,16 @@ export function godotStdioTransport(
 	const godot = options.godot ?? getGodotBinding()
 	const codec = jsonLineCodec<RPCMessage>()
 	const schedule = options.schedule ?? ((callback: () => void) => setTimeout(callback, 0))
+	const maxFrameBytes = options.maxFrameBytes ?? 1024 * 1024
+	if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
+		throw new RangeError("maxFrameBytes must be a positive safe integer")
+	}
 	let listener: ((message: RPCMessage) => void) | undefined
 	let scheduled = false
 	let closed = false
 	const closeListeners = new Set<(reason?: Error) => void>()
 	let remoteClosed = false
+	let reachedEof = false
 
 	const notifyRemoteClose = (reason?: Error) => {
 		if (closed || remoteClosed) return
@@ -160,19 +169,46 @@ export function godotStdioTransport(
 	const readNext = () => {
 		scheduled = false
 		if (closed || !listener) return
-		let frame: string
+		if (reachedEof) {
+			notifyRemoteClose()
+			return
+		}
+		const frameBytes: number[] = []
+		let oversized = false
 		try {
-			frame = godot.OS.read_string_from_stdin()
+			for (;;) {
+				// A one-byte read preserves line endings and avoids waiting for a
+				// full buffer on Unix or interpreting a short Windows read as padding.
+				const bytes = godot.OS.read_buffer_from_stdin(1)
+				if (bytes.size() === 0) {
+					reachedEof = true
+					break
+				}
+				const byte = bytes.get(0)
+				if (byte === 10) break
+				if (oversized) continue
+				if (frameBytes.length === maxFrameBytes) {
+					oversized = true
+					frameBytes.length = 0
+				} else {
+					frameBytes.push(byte)
+				}
+			}
+			if (oversized) {
+				options.onInvalidFrame?.("", new RangeError(`Stdin frame exceeds ${maxFrameBytes} bytes`))
+			} else if (frameBytes.length) {
+				if (frameBytes[frameBytes.length - 1] === 13) frameBytes.pop()
+				deliverFrame(new godot.PackedByteArray(frameBytes).get_string_from_utf8())
+			}
 		} catch (error) {
 			notifyRemoteClose(toError(error))
 			return
 		}
 		if (closed || !listener) return
-		if (frame.length === 0) {
+		if (reachedEof && !frameBytes.length) {
 			notifyRemoteClose()
 			return
 		}
-		deliverFrame(frame)
 		queueRead()
 	}
 	const queueRead = () => {

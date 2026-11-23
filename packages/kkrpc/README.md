@@ -253,10 +253,19 @@ expose(
 ```
 
 The parent uses `nodeStdioTransport()` exactly as shown above, with the Godot process's
-stdout and stdin. Godot's stdin API blocks the script thread, so this helper is intended for a
-dedicated RPC worker and must not be used on a real-time game-loop thread. On Windows exports,
-launch the console wrapper executable so stdin is available. Bundle the worker into a single
-CommonJS script before Godot imports it, keeping the built-in `godot` module external.
+stdout and stdin. The worker ignores blank LF and CRLF lines and assembles complete UTF-8
+frames before decoding them. It discards input lines larger than `maxFrameBytes` (1 MiB by
+default, excluding LF) and resumes at the next line.
+
+Godot's stdin API blocks the script thread, so use this only in a dedicated RPC worker.
+Microtasks can run between reads, but while stdin stays open and idle, RPC handlers awaiting
+a timer or asynchronous I/O can stall. The integration test covers the timer case. Don't
+rely on these handlers to complete without further input. Use a non-blocking transport
+if the worker needs independent timers or asynchronous I/O.
+
+On Windows exports, launch the console wrapper executable so stdin is available. Bundle the
+worker into a single CommonJS script before Godot imports it, keeping the built-in `godot`
+module external.
 
 ### GodotJS parent process
 
