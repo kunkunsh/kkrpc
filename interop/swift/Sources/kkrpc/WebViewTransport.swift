@@ -184,13 +184,14 @@ public actor WebViewTransport: Transport {
     }
 
     public func writeAdmitted(_ message: String, admit: @escaping @MainActor () -> Bool) async throws {
-        guard !isClosed else { throw KkrpcError.transportClosed }
+        guard !isClosed else { await MainActor.run { _ = admit() }; throw KkrpcError.transportClosed }
         let frame = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !frame.isEmpty else { return }
+        guard !frame.isEmpty else { await MainActor.run { _ = admit() }; return }
 
         if let deliveryPolicy {
             let maxFrameBytes = deliveryPolicy.maxFrameBytes
             guard frame.utf8.count <= maxFrameBytes else {
+                await MainActor.run { _ = admit() }
                 throw KkrpcError.encodingError
             }
         }
@@ -204,7 +205,9 @@ public actor WebViewTransport: Transport {
 
     public func close() async {
         isClosed = true
+        let discarded = pendingWrites
         pendingWrites = []
+        for pending in discarded { await MainActor.run { _ = pending.admit() } }
         inbox = []
         if let waiting {
             self.waiting = nil

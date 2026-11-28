@@ -318,7 +318,10 @@ public actor Server {
             "id": requestId,
             "v": admitted.value
         ]
-        guard let message = try? encodeMessage(payload) else { return }
+        guard JSONSerialization.isValidJSONObject(payload), let message = try? encodeMessage(payload) else {
+            await MainActor.run { _ = admitted.admit() }
+            return
+        }
         try? await transport.writeAdmitted(message, admit: admitted.admit)
     }
     
@@ -500,7 +503,12 @@ public actor Server {
         guard let live = inFlight[requestId], live.token == token else { return }
         inFlight.removeValue(forKey: requestId)
         live.timer?.cancel()
-        guard !live.responded else { return }
+        guard !live.responded else {
+            if case .success(let value) = outcome, let admitted = value as? AdmittedResult {
+                await MainActor.run { _ = admitted.admit() }
+            }
+            return
+        }
         switch outcome {
         case .success(let value):
             await sendResult(requestId: requestId, result: value)

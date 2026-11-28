@@ -65,6 +65,21 @@ final class WebViewDeliveryTests: XCTestCase {
     private static let fixedScript = "void window.__kunkunBridgeReceive?.(frame)"
 
     @MainActor
+    func testRejectedAndClosedQueuedWritesReleaseTheirAdmission() async throws {
+        let runner = RecordingScriptRunner(), gate = AdmissionGate(allowed: true)
+        let policy = DeliveryPolicy(script: Self.fixedScript, world: .page, maxFrameBytes: 2, argumentBuilder: { ["frame": $0] })
+        let transport = WebViewTransport(scriptRunner: runner, channelName: "bridge", deliveryPolicy: policy)
+        do { try await transport.writeAdmitted("oversize", admit: { gate.admit() }); XCTFail("oversize must fail") } catch {}
+        XCTAssertEqual(gate.checks, 1)
+        try await transport.writeAdmitted("ok", admit: { gate.admit() })
+        await transport.close()
+        XCTAssertEqual(gate.checks, 2)
+        do { try await transport.writeAdmitted("ok", admit: { gate.admit() }); XCTFail("closed must fail") } catch {}
+        XCTAssertEqual(gate.checks, 3)
+        XCTAssertTrue(runner.invocations.isEmpty)
+    }
+
+    @MainActor
     func testUsesFixedScriptAndPassesHostileFrameOnlyAsArgument() async throws {
         let runner = RecordingScriptRunner()
         let world = WKContentWorld.world(name: "kkrpc-delivery-test")

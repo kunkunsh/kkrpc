@@ -555,6 +555,21 @@ final class AsyncHandlerTests: XCTestCase {
         XCTAssertEqual(checksAfter, 2)
     }
 
+    func testAdmittedResultReleasesItsFenceWhenResponseCannotEncode() async {
+        let transport = RecordingTransport()
+        let gate = await MainActor.run { AdmissionGate(allowed: true) }
+        let api: [String: Any] = ["apps": ["page": { (_: [Any]) async throws -> Any in
+            AdmittedResult(value: Double.nan, admit: { gate.admit() })
+        } as AsyncHandler]]
+        let server = Server(transport: transport, api: api)
+        await server.accept(request(id: firstID, path: ["apps", "page"]))
+        await server.waitUntilIdleForTesting()
+        let checks = await MainActor.run { gate.checks }
+        let writes = await transport.responseCount()
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(writes, 0)
+    }
+
     /// Eight ordinary calls cannot consume two additional, path-scoped control slots.
     func testReservedControlSlotsRemainAvailableAtSaturation() async throws {
         let gate = Gate()
