@@ -61,8 +61,62 @@ private func waitForSignal(_ semaphore: DispatchSemaphore) -> Bool {
     semaphore.wait(timeout: .now() + 2) == .success
 }
 
+private actor FlushPause {
+    private(set) var entered = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
+    func resume() { continuation?.resume(); continuation = nil }
+}
+
 final class WebViewDeliveryTests: XCTestCase {
     private static let fixedScript = "void window.__kunkunBridgeReceive?.(frame)"
+
+    func testCloseReleasesHeldFlushBeforeItResumesAndWritesNothing() async throws {
+        let (runner, gate, transport) = await MainActor.run {
+            let runner = RecordingScriptRunner(), gate = AdmissionGate(allowed: true)
+            let policy = DeliveryPolicy(script: Self.fixedScript, world: .page, maxFrameBytes: 4096, argumentBuilder: { ["frame": $0] })
+            return (runner, gate, WebViewTransport(scriptRunner: runner, channelName: "bridge", deliveryPolicy: policy))
+        }
+        let pause = FlushPause()
+        await transport.setBeforeFlushForTesting { await pause.wait() }
+        try await transport.writeAdmitted("one", admit: { gate.admit() })
+        try await transport.writeAdmitted("two", admit: { gate.admit() })
+        let flushing = Task { await transport.pageDidLoad() }
+        for _ in 0..<100 where !(await pause.entered) { try await Task.sleep(nanoseconds: 10_000_000) }
+        let entered = await pause.entered
+        XCTAssertTrue(entered)
+        await transport.close()
+        let checks = await MainActor.run { gate.checks }
+        XCTAssertEqual(checks, 2, "both held admissions must release before flush resumes")
+        await pause.resume()
+        _ = await flushing.value
+        let count = await MainActor.run { runner.invocations.count }
+        XCTAssertEqual(count, 0)
+    }
+
+    func testCancelledFlushReleasesHeldAdmissionsBeforeResuming() async throws {
+        let (runner, gate, transport) = await MainActor.run {
+            let runner = RecordingScriptRunner(), gate = AdmissionGate(allowed: true)
+            let policy = DeliveryPolicy(script: Self.fixedScript, world: .page, maxFrameBytes: 4096, argumentBuilder: { ["frame": $0] })
+            return (runner, gate, WebViewTransport(scriptRunner: runner, channelName: "bridge", deliveryPolicy: policy))
+        }
+        let pause = FlushPause()
+        await transport.setBeforeFlushForTesting { await pause.wait() }
+        try await transport.writeAdmitted("one", admit: { gate.admit() })
+        let flushing = Task { await transport.pageDidLoad() }
+        for _ in 0..<100 where !(await pause.entered) { try await Task.sleep(nanoseconds: 10_000_000) }
+        flushing.cancel()
+        for _ in 0..<100 {
+            if await MainActor.run(body: { gate.checks == 1 }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let checks = await MainActor.run { gate.checks }
+        XCTAssertEqual(checks, 1, "cancellation releases while flush is paused")
+        await pause.resume()
+        _ = await flushing.value
+        let count = await MainActor.run { runner.invocations.count }
+        XCTAssertEqual(count, 0)
+    }
 
     @MainActor
     func testRejectedAndClosedQueuedWritesReleaseTheirAdmission() async throws {

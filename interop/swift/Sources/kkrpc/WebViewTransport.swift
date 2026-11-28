@@ -75,6 +75,19 @@ public final class DeliveryPolicy {
 /// becomes a syntax error; JSON's string grammar is a subset of JavaScript's, so
 /// a JSON-encoded string is always a valid literal.
 public actor WebViewTransport: Transport {
+    private final class DispatchState: @unchecked Sendable {
+        let lock = NSLock()
+        var closed = false
+        func close() { lock.withLock { closed = true } }
+        func whileOpen(_ action: () -> Void) { lock.withLock { if !closed { action() } } }
+    }
+    private final class Admission: @unchecked Sendable {
+        let callback: @MainActor () -> Bool
+        @MainActor private var consumed = false
+        init(_ callback: @escaping @MainActor () -> Bool) { self.callback = callback }
+        @MainActor func take() -> Bool { guard !consumed else { return false }; consumed = true; return callback() }
+        @MainActor func discard() { _ = take() }
+    }
     private let channelName: String
     private let receiveName: String
     private weak var webView: WKWebView?
@@ -84,11 +97,16 @@ public actor WebViewTransport: Transport {
     private var inbox: [String] = []
     private var waiting: CheckedContinuation<String?, Never>?
     private struct PendingWrite {
+        let id: UUID
         let frame: String
-        let admit: @MainActor () -> Bool
+        let admission: Admission
     }
 
     private var pendingWrites: [PendingWrite] = []
+    private var flushingWrites: [UUID: PendingWrite] = [:]
+    private let dispatchState = DispatchState()
+    private var beforeFlushForTesting: (@Sendable () async -> Void)?
+    func setBeforeFlushForTesting(_ hook: @escaping @Sendable () async -> Void) { beforeFlushForTesting = hook }
     private var pageIsReady = false
     private var isClosed = false
 
@@ -128,12 +146,18 @@ public actor WebViewTransport: Transport {
     ///
     /// Everything written before this point is flushed here, in order.
     public func pageDidLoad() async {
+        await withTaskCancellationHandler {
         pageIsReady = true
         let held = pendingWrites
         pendingWrites = []
+        for pending in held { flushingWrites[pending.id] = pending }
         for pending in held {
-            await evaluate(pending.frame, admit: pending.admit)
+            if isClosed { continue }
+            await beforeFlushForTesting?()
+            await evaluate(pending)
+            flushingWrites[pending.id] = nil
         }
+        } onCancel: { Task { await self.close() } }
     }
 
     /// Called by the host's `WKScriptMessageHandler` for every frame the page posts.
@@ -196,18 +220,23 @@ public actor WebViewTransport: Transport {
             }
         }
 
+        let pending = PendingWrite(id: UUID(), frame: frame, admission: Admission(admit))
         guard pageIsReady else {
-            pendingWrites.append(PendingWrite(frame: frame, admit: admit))
+            pendingWrites.append(pending)
             return
         }
-        await evaluate(frame, admit: admit)
+        flushingWrites[pending.id] = pending
+        await evaluate(pending)
+        flushingWrites[pending.id] = nil
     }
 
     public func close() async {
         isClosed = true
-        let discarded = pendingWrites
+        dispatchState.close()
+        let discarded = pendingWrites + Array(flushingWrites.values)
         pendingWrites = []
-        for pending in discarded { await MainActor.run { _ = pending.admit() } }
+        flushingWrites = [:]
+        for pending in discarded { await MainActor.run { pending.admission.discard() } }
         inbox = []
         if let waiting {
             self.waiting = nil
@@ -220,27 +249,28 @@ public actor WebViewTransport: Transport {
     /// no other way to observe it without a live page.
     var heldWriteCountForTesting: Int { pendingWrites.count }
 
-    private func evaluate(_ frame: String, admit: @escaping @MainActor () -> Bool) async {
+    private func evaluate(_ pending: PendingWrite) async {
+        let frame = pending.frame, admission = pending.admission, dispatchState = self.dispatchState
         if let deliveryPolicy {
             let scriptRunner = self.scriptRunner
             await MainActor.run {
-                let arguments = deliveryPolicy.argumentBuilder(frame)
-                guard admit() else { return }
-                scriptRunner?.run(
-                    deliveryPolicy.script,
-                    arguments: arguments,
-                    in: deliveryPolicy.world
-                )
+                dispatchState.whileOpen {
+                    let arguments = deliveryPolicy.argumentBuilder(frame)
+                    guard admission.take() else { return }
+                    scriptRunner?.run(deliveryPolicy.script, arguments: arguments, in: deliveryPolicy.world)
+                }
             }
             return
         }
 
-        guard let literal = Self.javaScriptStringLiteral(frame) else { return }
+        guard let literal = Self.javaScriptStringLiteral(frame) else { await MainActor.run { admission.discard() }; return }
         let script = "globalThis.\(receiveName) && globalThis.\(receiveName)(\(literal))"
         let webView = self.webView
         await MainActor.run {
-            guard admit() else { return }
-            webView?.evaluateJavaScript(script, completionHandler: nil)
+            dispatchState.whileOpen {
+                guard admission.take() else { return }
+                webView?.evaluateJavaScript(script, completionHandler: nil)
+            }
         }
     }
 
