@@ -137,6 +137,17 @@ for await (const line of wrap<LogAPI>(transport).tail("api")) {
 }
 ```
 
+## Realtime State Sync Patterns
+
+For live state (collaborative editing, dashboards, presence), kkrpc carries the updates and your code owns the sync rules. Working references: `examples/realtime-editor` (Yjs updates plus remote cursors) and `examples/realtime-workbench` (server-authoritative snapshots). Lessons from them, each verified by tests there:
+
+- Register a subscriber when the method is called, not inside the async generator body. Return an `AsyncIterable` whose subscription already exists, and send a first `ready` frame. The client calls `sync()` only after `ready`, so no update can fall in a gap.
+- Do not rely on pull-based backpressure to bound server memory. A reader that never pulls still received about 30 frames before the server paused (measured). Coalesce per subscriber yourself: latest-value for state, merge for CRDT updates (`Y.mergeUpdates`).
+- Give every connection attempt a generation number and ignore callbacks from older generations. A local `close()` does not report a drop, so keep your own `intentional` flag and schedule reconnects from `onClose` and from stream end.
+- `kkrpc/ws` is JSON only. Binary data must be base64: measured +33% on 1 MB, and a 30-byte CRDT update was 170 to 265 bytes on the wire because of the RPC envelope. Use a binary protocol if small-update bytes matter.
+- `validationPlugin` validates the argument list, so each method input is `z.tuple([...])`. It does not validate streamed frames or return values; validate anything a peer can influence and another peer will render (for example awareness color strings that end up in an inline `style`).
+- Bind a connection to the identity it may speak for (one awareness client id per connection) and rate-limit pushes on the server.
+
 ## Remote References Example
 
 ```typescript
