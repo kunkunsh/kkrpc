@@ -62,6 +62,18 @@ export function Header({ session, docId }: { session: DocSession; docId: string 
 				</Button>
 			</div>
 			<Collaborators session={session} />
+			{snap.blocked !== null && (
+				<div
+					data-testid="sync-blocked"
+					role="alert"
+					className="border-destructive/40 bg-destructive/10 text-destructive w-full rounded-md border px-3 py-2 text-sm"
+				>
+					<span className="font-semibold">Not synced.</span> The server refused a change from this
+					tab, so your edits here stay local and are not sent; edits from other tabs still arrive.
+					Reloading the page discards this tab's unsent edits and loads the shared document again.{" "}
+					<span className="break-all opacity-80">{snap.blocked}</span>
+				</div>
+			)}
 		</header>
 	)
 }

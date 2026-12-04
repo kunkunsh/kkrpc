@@ -7,6 +7,7 @@
  * blocked `next()` as done, so server-side cancellation does not depend on the
  * consumer ever calling `next()` again.
  */
+import { LatestValueMailbox } from "kkrpc-realtime-kit"
 import { LIMITS, type WorkbenchSnapshot } from "../shared/model.ts"
 
 export interface HubMetrics {
@@ -15,62 +16,8 @@ export interface HubMetrics {
 	coalesced: number
 }
 
-export class SnapshotMailbox {
-	private pending: WorkbenchSnapshot | undefined
-	private waiter: ((result: IteratorResult<WorkbenchSnapshot>) => void) | undefined
-	private isClosed = false
-
-	constructor(
-		private readonly hub: SnapshotHub,
-		initial: WorkbenchSnapshot
-	) {
-		this.pending = initial
-	}
-
-	get closed(): boolean {
-		return this.isClosed
-	}
-
-	/** Returns true when an unconsumed pending snapshot was replaced. */
-	push(snapshot: WorkbenchSnapshot): boolean {
-		if (this.isClosed) return false
-		if (this.waiter) {
-			const resolve = this.waiter
-			this.waiter = undefined
-			resolve({ done: false, value: snapshot })
-			return false
-		}
-		const replaced = this.pending !== undefined
-		this.pending = snapshot
-		return replaced
-	}
-
-	next(): Promise<IteratorResult<WorkbenchSnapshot>> {
-		if (this.isClosed) return Promise.resolve({ done: true, value: undefined })
-		if (this.pending !== undefined) {
-			const value = this.pending
-			this.pending = undefined
-			return Promise.resolve({ done: false, value })
-		}
-		return new Promise((resolve) => {
-			this.waiter = resolve
-		})
-	}
-
-	/** Idempotent. Unregisters from the hub and wakes a blocked `next()`. */
-	close(): void {
-		if (this.isClosed) return
-		this.isClosed = true
-		this.pending = undefined
-		this.hub.remove(this)
-		const resolve = this.waiter
-		this.waiter = undefined
-		resolve?.({ done: true, value: undefined })
-	}
-}
-
 export class SnapshotHub {
-	private readonly mailboxes = new Set<SnapshotMailbox>()
+	private readonly mailboxes = new Set<LatestValueMailbox<WorkbenchSnapshot>>()
 	private publishes = 0
 	private coalesced = 0
 
@@ -81,9 +28,11 @@ export class SnapshotHub {
 	 * synchronous step, so the subscriber never misses a commit between capture
 	 * and registration.
 	 */
-	subscribe(current: WorkbenchSnapshot): SnapshotMailbox {
+	subscribe(current: WorkbenchSnapshot): LatestValueMailbox<WorkbenchSnapshot> {
 		if (this.mailboxes.size >= this.maxSubscribers) throw new Error("subscriber limit reached")
-		const mailbox = new SnapshotMailbox(this, current)
+		const mailbox = new LatestValueMailbox<WorkbenchSnapshot>({ value: current }, (m) =>
+			this.mailboxes.delete(m)
+		)
 		this.mailboxes.add(mailbox)
 		return mailbox
 	}
@@ -93,10 +42,6 @@ export class SnapshotHub {
 		for (const mailbox of [...this.mailboxes]) {
 			if (mailbox.push(snapshot)) this.coalesced++
 		}
-	}
-
-	remove(mailbox: SnapshotMailbox): void {
-		this.mailboxes.delete(mailbox)
 	}
 
 	metrics(): HubMetrics {

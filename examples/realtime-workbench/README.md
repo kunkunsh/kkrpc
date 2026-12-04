@@ -43,7 +43,7 @@ The inspector (right column) shows connection status, generation, accepted and i
 ## Tests
 
 ```bash
-pnpm test          # unit + real-socket integration (bun test), 38 tests
+pnpm test          # unit + real-socket integration (bun test), 43 tests
 pnpm check-types   # tsc --noEmit
 pnpm test:e2e      # vite build, then Playwright against real Google Chrome
 ```
@@ -70,6 +70,8 @@ tests/e2e/         Playwright, real Chrome, isolated contexts
 ```
 
 kkrpc is used as shipped; no core change was needed. The example relies on `expose`/`wrap`/`dispose` (`kkrpc/streaming`) and `webSocketTransport` (`kkrpc/ws`).
+
+One guard is needed on top: kkrpc core currently dispatches `get`, `set` and `new` requests, and calls, on any path of the exposed object (including `__proto__` and `constructor`), and the validation plugin only checks calls. The server therefore puts `callOnlyPlugin(api)` from `kkrpc-realtime-kit` first in the plugin list of `expose()`, so only calls to the API's own functions get through (`tests/integration/hostile-wire.test.ts`). A request target that cannot be parsed gets HTTP 400 instead of crashing the process.
 
 ## Limitations (read before sharing)
 

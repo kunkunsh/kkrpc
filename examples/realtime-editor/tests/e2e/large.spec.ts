@@ -23,8 +23,11 @@ test("a keystroke in a 500-page document sends and renders only a few bytes and 
 	await a.keyboard.type(".")
 	await expect.poll(() => textOf(b)).toMatch(/\.$/)
 
+	const sentBefore = await metric(a, "metric-total-out")
 	await a.keyboard.press("ControlOrMeta+Home")
 	await a.keyboard.type("Z")
+	// Wait for this keystroke's push before reading its size.
+	await expect.poll(() => metric(a, "metric-total-out")).toBeGreaterThan(sentBefore)
 	expect(await metric(a, "metric-last-out")).toBeLessThan(200)
 
 	await expect.poll(() => textOf(b)).toMatch(/^Z/)

@@ -3,6 +3,7 @@
  * share one WorkbenchStore and one SnapshotHub. The facade is the only place a
  * client can reach domain state; there is no generic dispatch.
  */
+import { createSubscription, LatestValueMailbox } from "kkrpc-realtime-kit"
 import type { ServerMetrics, SessionInfo, WorkbenchAPI } from "../shared/api.ts"
 import {
 	DOMAIN_VERSION,
@@ -11,7 +12,7 @@ import {
 	type WorkbenchSnapshot
 } from "../shared/model.ts"
 import type { PresenceHub } from "./presence-hub.ts"
-import type { SnapshotHub, SnapshotMailbox } from "./snapshot-hub.ts"
+import type { SnapshotHub } from "./snapshot-hub.ts"
 import type { Actor, WorkbenchStore } from "./store.ts"
 
 export const SERVER_NAME = "kkrpc realtime workbench"
@@ -95,10 +96,11 @@ export function makeApi(deps: ApiDeps): WorkbenchAPI {
 			watch() {
 				actor()
 				// Capture and register in one synchronous step: no gap between the two.
-				const mailbox: SnapshotMailbox = hub.subscribe(store.snapshot())
-				if (context.abort.signal.aborted) mailbox.close()
-				else context.abort.signal.addEventListener("abort", () => mailbox.close(), { once: true })
-				return snapshotFrames(mailbox)
+				return createSubscription<WorkbenchSnapshot, SnapshotFrame>({
+					mailbox: hub.subscribe(store.snapshot()),
+					signal: context.abort.signal,
+					map: (snapshot) => ({ type: "snapshot", snapshot })
+				})
 			}
 		},
 		questions: {
@@ -124,25 +126,6 @@ export function makeApi(deps: ApiDeps): WorkbenchAPI {
 	}
 }
 
-/** Wrap a mailbox as an AsyncIterable of frames. `return()` closes the mailbox. */
-function snapshotFrames(mailbox: SnapshotMailbox): AsyncIterable<SnapshotFrame> {
-	return {
-		[Symbol.asyncIterator]() {
-			return {
-				async next(): Promise<IteratorResult<SnapshotFrame>> {
-					const result = await mailbox.next()
-					if (result.done) return { done: true, value: undefined }
-					return { done: false, value: { type: "snapshot", snapshot: result.value } }
-				},
-				async return(): Promise<IteratorResult<SnapshotFrame>> {
-					mailbox.close()
-					return { done: true, value: undefined }
-				}
-			}
-		}
-	}
-}
-
 /** Display label only: printable, trimmed, bounded. It is not an identity or permission. */
 export function sanitizeLabel(raw: unknown): string {
 	const text = typeof raw === "string" ? raw : ""
@@ -159,49 +142,16 @@ function presenceFrames(
 	presence: PresenceHub,
 	context: ConnectionContext
 ): AsyncIterable<PresenceFrame> {
-	let pending: PresenceFrame | undefined = presence.frame()
-	let wake: ((result: IteratorResult<PresenceFrame>) => void) | undefined
-	let done = false
-	const unsubscribe = presence.subscribe((frame) => {
-		if (done) return
-		if (wake) {
-			const resolve = wake
-			wake = undefined
-			resolve({ done: false, value: frame })
-		} else {
-			pending = frame
-		}
-	})
-	const close = () => {
-		if (done) return
-		done = true
-		pending = undefined
+	let unsubscribe = () => {}
+	const mailbox = new LatestValueMailbox<PresenceFrame>({ value: presence.frame() }, () =>
 		unsubscribe()
-		const resolve = wake
-		wake = undefined
-		resolve?.({ done: true, value: undefined })
-	}
-	if (context.abort.signal.aborted) close()
-	else context.abort.signal.addEventListener("abort", close, { once: true })
-	return {
-		[Symbol.asyncIterator]() {
-			return {
-				next(): Promise<IteratorResult<PresenceFrame>> {
-					if (done) return Promise.resolve({ done: true, value: undefined })
-					if (pending) {
-						const value = pending
-						pending = undefined
-						return Promise.resolve({ done: false, value })
-					}
-					return new Promise((resolve) => {
-						wake = resolve
-					})
-				},
-				return(): Promise<IteratorResult<PresenceFrame>> {
-					close()
-					return Promise.resolve({ done: true, value: undefined })
-				}
-			}
-		}
-	}
+	)
+	unsubscribe = presence.subscribe((frame) => {
+		mailbox.push(frame)
+	})
+	return createSubscription<PresenceFrame, PresenceFrame>({
+		mailbox,
+		signal: context.abort.signal,
+		map: (frame) => frame
+	})
 }

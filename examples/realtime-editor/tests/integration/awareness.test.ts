@@ -24,11 +24,29 @@ async function open(docId: string, name: string, color = "#3e63dd"): Promise<Doc
 	await waitFor(() => online(s), "online")
 	return s
 }
-const apiOf = (s: DocSession) => (s as unknown as { attempt: { api: EditorAPI } }).attempt.api
+/** The live API of a session that is online (`open` waits for that). */
+const apiOf = (s: DocSession): EditorAPI => s.api!
 const peers = (s: DocSession) =>
 	[...s.awareness.getStates().entries()]
 		.filter(([id]) => id !== s.ydoc.clientID)
 		.map(([, st]) => (st as { user?: { name: string } }).user?.name)
+
+/** A kkrpc connection that said hello and nothing else: it has no awareness binding yet. */
+async function rawConnection(sessionId: string) {
+	const { wrap, dispose } = await import("kkrpc/streaming")
+	const { webSocketTransport } = await import("kkrpc/ws")
+	const socket = new WebSocket(server.url)
+	await new Promise((r) => socket.addEventListener("open", r, { once: true }))
+	const api = wrap<EditorAPI>(webSocketTransport(socket))
+	await api.system.hello({ protocol: 1, sessionId })
+	return {
+		api,
+		close: () => {
+			dispose(api)
+			socket.close()
+		}
+	}
+}
 
 /** A hand-built awareness update, the same bytes y-protocols would produce, for any state. */
 function rawAwareness(clientID: number, clock: number, state: unknown): string {
@@ -164,6 +182,76 @@ describe("remote cursors (awareness) over kkrpc", () => {
 			})
 		).rejects.toThrow(/awareness_spoof/)
 		expect((a.awareness.getLocalState() as { user: { name: string } }).user.name).toBe("Fox 11")
+	})
+
+	test("a fresh connection cannot take over a client id another live connection owns", async () => {
+		server = await startServer()
+		const observer = await open("aw9", "Observer 1")
+		const named = (name: string) => ({ user: { name, color: "#112233" } })
+		const a = await rawConnection("victim-conn-01")
+		const b = await rawConnection("attacker-conn-01")
+		try {
+			await a.api.awareness.push({ docId: "aw9", update: rawAwareness(4242, 1, named("Victim")) })
+			await waitFor(() => peers(observer).includes("Victim"), "observer sees the victim")
+
+			// B never pushed before, so it has no binding of its own. It claims 4242 with a huge clock.
+			await expect(
+				b.api.awareness.push({
+					docId: "aw9",
+					update: rawAwareness(4242, 1_000_000, named("IMPERSONATED"))
+				})
+			).rejects.toThrow(/awareness_spoof/)
+
+			// A is not muted: its next push (clock 2) is applied and reaches the observer.
+			await a.api.awareness.push({
+				docId: "aw9",
+				update: rawAwareness(4242, 2, named("Victim again"))
+			})
+			await waitFor(() => peers(observer).includes("Victim again"), "victim's update arrives")
+			expect(peers(observer)).not.toContain("IMPERSONATED")
+
+			// B leaving does not remove A's cursor.
+			b.close()
+			await new Promise((r) => setTimeout(r, 200))
+			expect(peers(observer)).toContain("Victim again")
+		} finally {
+			a.close()
+			b.close()
+		}
+	})
+
+	test("a clock far above the stored clock, or a huge first clock, is rejected", async () => {
+		server = await startServer()
+		const a = await open("aw10", "Fox 11")
+		const id = a.ydoc.clientID
+		const named = { user: { name: "Fox 11", color: "#3e63dd" } }
+		await waitFor(() => server.store.awarenessClock("aw10", id) !== undefined, "a's state stored")
+		const stored = server.store.awarenessClock("aw10", id)!
+		await expect(
+			apiOf(a).awareness.push({ docId: "aw10", update: rawAwareness(id, stored + 100_001, named) })
+		).rejects.toThrow(/invalid_awareness/)
+		await expect(
+			apiOf(a).awareness.push({ docId: "aw10", update: rawAwareness(id, stored + 100_000, named) })
+		).resolves.toEqual({ ok: true })
+
+		// An id nobody has used yet, from a connection with no binding: the first clock is capped.
+		const fresh = await rawConnection("fresh-conn-0001")
+		try {
+			await expect(
+				fresh.api.awareness.push({
+					docId: "aw10",
+					update: rawAwareness(777_001, 10_000_001, named)
+				})
+			).rejects.toThrow(/invalid_awareness/)
+			await expect(
+				fresh.api.awareness.push({
+					docId: "aw10",
+					update: rawAwareness(777_001, 10_000_000, named)
+				})
+			).resolves.toEqual({ ok: true })
+		} finally {
+			fresh.close()
+		}
 	})
 
 	test("oversize and malformed bytes are rejected", async () => {

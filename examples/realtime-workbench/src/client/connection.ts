@@ -1,27 +1,16 @@
 /**
- * Connection lifecycle for one browser tab.
- *
- * Each attempt creates a fresh WebSocket, transport and streaming channel under
- * a new generation number. Callbacks, delayed results and stream frames from an
- * older generation are ignored. A dropped connection schedules one retry with
- * exponential backoff and jitter. Intentional disconnect never reconnects.
+ * Connection for one browser tab. The lifecycle (sockets, generations, backoff, handshake timeout,
+ * intentional disconnect, fatal errors) is `ReconnectingClient` from `kkrpc-realtime-kit`. This file
+ * adds what the workbench does on top: the hello and session handshake, the presence stream, the
+ * snapshot frame loop, keep-alive pings, wire counting and the RPC helpers.
  */
-import { dispose, wrap } from "kkrpc/streaming"
+import { ReconnectingClient, type AttemptContext, type ClientStatus } from "kkrpc-realtime-kit"
 import type { RPCMessage, Transport } from "kkrpc/streaming"
-import { webSocketTransport } from "kkrpc/ws"
 import type { ResolveInput, ServerMetrics, SessionInfo, WorkbenchAPI } from "../shared/api.ts"
 import { DOMAIN_VERSION, type PresenceClient, type WorkbenchSnapshot } from "../shared/model.ts"
 
-export type ConnectionStatus =
-	| "idle"
-	| "connecting"
-	| "syncing"
-	| "online"
-	| "reconnecting"
-	| "offline"
-	| "incompatible"
-	| "error"
-	| "disposed"
+/** The kit's statuses, plus "error" which this client has always exposed. */
+export type ConnectionStatus = ClientStatus | "error"
 
 export interface WireEvent {
 	direction: "out" | "in"
@@ -50,187 +39,109 @@ export interface ConnectionOptions {
 	createSocket?: (url: string) => WebSocket
 }
 
-interface Attempt {
-	generation: number
-	socket: WebSocket
-	transport: Transport<RPCMessage>
-	api?: WorkbenchAPI
-	closed: boolean
-}
-
-const DEFAULT_BACKOFF = [250, 500, 1000, 2000, 5000]
+/** Statuses during which keep-alive pings may run (a connection exists, and it is or was being set up). */
+const PINGING: ReadonlySet<ConnectionStatus> = new Set(["syncing", "online"])
 
 export class WorkbenchConnection {
-	private generation = 0
-	private status: ConnectionStatus = "idle"
-	private attempt: Attempt | undefined
-	private retryTimer: ReturnType<typeof setTimeout> | undefined
-	private retryCount = 0
-	private intentional = false
-	private disposed = false
+	private readonly client: ReconnectingClient<WorkbenchAPI>
 	private pingTimer: ReturnType<typeof setInterval> | undefined
-	private readonly backoff: number[]
-	private readonly random: () => number
 
 	constructor(private readonly options: ConnectionOptions) {
-		this.backoff = options.backoffMs ?? DEFAULT_BACKOFF
-		this.random = options.random ?? Math.random
+		this.client = new ReconnectingClient<WorkbenchAPI>({
+			url: options.url,
+			handshakeTimeoutMs: options.handshakeTimeoutMs,
+			backoffMs: options.backoffMs,
+			random: options.random,
+			createSocket: options.createSocket,
+			wrapTransport: (transport) => countingTransport(transport, options.events.onWire),
+			run: (ctx) => this.run(ctx),
+			isFatal: (error) => messageOf(error).includes("unsupported domain version"),
+			onStatus: (status, detail) => this.emitStatus(status, detail)
+		})
 	}
 
 	/** Current generation. Frames tagged with an older value must be dropped by the caller. */
 	get currentGeneration(): number {
-		return this.generation
+		return this.client.currentGeneration
 	}
 
 	get currentStatus(): ConnectionStatus {
-		return this.status
+		return this.client.currentStatus
 	}
 
 	connect(): void {
-		if (this.disposed) return
-		this.intentional = false
-		this.clearRetry()
-		this.start()
+		this.client.connect()
 	}
 
 	/** Intentional offline: closes this tab's socket and never reconnects by itself. */
 	disconnect(): void {
-		if (this.disposed) return
-		this.intentional = true
-		this.clearRetry()
-		this.teardown()
-		this.setStatus("offline", "disconnected by this client")
+		this.client.disconnect()
 	}
 
 	dispose(): void {
-		if (this.disposed) return
-		this.disconnect()
-		this.disposed = true
-		this.setStatus("disposed")
+		this.client.dispose()
 	}
 
 	/** The API of the live attempt, only while online. */
 	get liveApi(): WorkbenchAPI | undefined {
-		if (this.status !== "online") return undefined
-		return this.attempt?.api
+		return this.client.liveApi
 	}
 
-	private start(): void {
-		this.teardown()
-		const generation = ++this.generation
-		const socket = this.options.createSocket?.(this.options.url) ?? new WebSocket(this.options.url)
-		const base = webSocketTransport(socket)
-		const transport = countingTransport(base, this.options.events.onWire)
-		const attempt: Attempt = { generation, socket, transport, closed: false }
-		this.attempt = attempt
-		this.setStatus(this.retryCount > 0 ? "reconnecting" : "connecting")
+	// ---- one attempt, run by the client after the socket opened ----
 
-		transport.onClose?.((reason) => {
-			if (attempt.closed || this.intentional) return
-			this.onDrop(attempt, reason?.message ?? "connection closed")
+	private async run(ctx: AttemptContext<WorkbenchAPI>): Promise<void> {
+		const { api } = ctx
+		const session = await api.system.hello({
+			domainVersion: DOMAIN_VERSION,
+			label: this.options.label,
+			sessionId: this.options.sessionId
 		})
-		void this.run(attempt)
-	}
+		if (!ctx.isCurrent()) return
+		this.options.events.onSession(session, ctx.generation)
+		this.startPings(ctx)
 
-	private async run(attempt: Attempt): Promise<void> {
-		const current = () => !attempt.closed && attempt.generation === this.generation
-		try {
-			await waitForOpen(attempt.socket, this.options.handshakeTimeoutMs ?? 5000)
-			if (!current()) return
-			const api = wrap<WorkbenchAPI>(attempt.transport)
-			attempt.api = api
-			this.setStatus("syncing")
-
-			const session = await api.system.hello({
-				domainVersion: DOMAIN_VERSION,
-				label: this.options.label,
-				sessionId: this.options.sessionId
-			})
-			if (!current()) return
-			this.retryCount = 0
-			this.options.events.onSession(session, attempt.generation)
-			this.startPings(attempt)
-			// Presence is a second stream on the same channel; it never touches the domain revision.
-			void (async () => {
-				try {
-					for await (const frame of api.system.watchPresence()) {
-						if (!current()) break
-						this.options.events.onPresence(frame.clients, attempt.generation)
-					}
-				} catch {
-					// Ends with the channel; reconnect logic lives in the watch loop.
+		// Presence is a second stream on the same channel; it never touches the domain revision.
+		void (async () => {
+			try {
+				for await (const frame of api.system.watchPresence()) {
+					if (!ctx.isCurrent()) break
+					this.options.events.onPresence(frame.clients, ctx.generation)
 				}
-			})()
+			} catch {
+				// Ends with the channel; reconnect logic lives in the watch loop.
+			}
+		})()
 
-			for await (const frame of api.workbench.watch()) {
-				if (!current()) break
-				if (frame.type === "snapshot") {
-					if (this.status !== "online") this.setStatus("online")
-					this.options.events.onFrame(frame.snapshot, attempt.generation)
-				}
+		for await (const frame of api.workbench.watch()) {
+			if (!ctx.isCurrent()) break
+			if (frame.type === "snapshot") {
+				if (this.client.currentStatus !== "online") ctx.setStatus("online")
+				this.options.events.onFrame(frame.snapshot, ctx.generation)
 			}
-			if (current() && !this.intentional) this.onDrop(attempt, "snapshot stream ended")
-		} catch (error) {
-			if (!current() || this.intentional) return
-			const message = error instanceof Error ? error.message : String(error)
-			if (message.includes("unsupported domain version")) {
-				this.teardown()
-				this.setStatus("incompatible", message)
-				return
-			}
-			this.onDrop(attempt, message)
 		}
+		// Thrown (not returned) so the client reports the same drop reason as before.
+		throw new Error("snapshot stream ended")
 	}
 
-	private onDrop(attempt: Attempt, reason: string): void {
-		if (attempt.closed) return
-		if (attempt.generation !== this.generation) return
-		this.teardown()
-		if (this.intentional || this.disposed) return
-		const base = this.backoff[Math.min(this.retryCount, this.backoff.length - 1)] ?? 5000
-		const delay = Math.round(base * (0.8 + this.random() * 0.4))
-		this.retryCount++
-		this.setStatus("reconnecting", `${reason}; retrying in ${delay}ms`)
-		this.retryTimer = setTimeout(() => {
-			this.retryTimer = undefined
-			if (!this.intentional && !this.disposed) this.start()
-		}, delay)
+	private emitStatus(status: ConnectionStatus, detail: string): void {
+		if (!PINGING.has(status)) this.stopPings()
+		// The workbench has always reported these details; the kit uses its own wording.
+		const text = status === "offline" ? "disconnected by this client" : detail
+		this.options.events.onStatus(status, text === "" ? undefined : text)
 	}
 
-	/** Close the live attempt. Idempotent. Local close never triggers onDrop. */
-	private teardown(): void {
-		this.stopPings()
-		const attempt = this.attempt
-		if (!attempt || attempt.closed) return
-		attempt.closed = true
-		if (attempt.api) dispose(attempt.api)
-		attempt.transport.close?.()
-		this.attempt = undefined
-	}
-
-	private clearRetry(): void {
-		if (this.retryTimer) clearTimeout(this.retryTimer)
-		this.retryTimer = undefined
-	}
-
-	private startPings(attempt: Attempt): void {
+	private startPings(ctx: AttemptContext<WorkbenchAPI>): void {
 		this.stopPings()
 		this.pingTimer = setInterval(() => {
-			const api = attempt.api
-			if (!api || attempt.closed || attempt.generation !== this.generation) return
+			if (!ctx.isCurrent()) return
 			// Explicit RTT probe only; no business state is polled.
-			api.system.ping().catch(() => {})
+			ctx.api.system.ping().catch(() => {})
 		}, 10_000)
 	}
 
 	private stopPings(): void {
 		if (this.pingTimer) clearInterval(this.pingTimer)
 		this.pingTimer = undefined
-	}
-
-	private setStatus(status: ConnectionStatus, detail?: string): void {
-		this.status = status
-		this.options.events.onStatus(status, detail)
 	}
 
 	// ---- RPC helpers used by the client store. They refuse to run unless online. ----
@@ -274,33 +185,8 @@ export class WorkbenchConnection {
 	}
 }
 
-/** Resolves on `open`, rejects on close/error or after the handshake deadline. */
-function waitForOpen(socket: WebSocket, timeoutMs: number): Promise<void> {
-	if (socket.readyState === WebSocket.OPEN) return Promise.resolve()
-	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => {
-			cleanup()
-			reject(new Error("handshake timeout"))
-		}, timeoutMs)
-		const onOpen = () => {
-			cleanup()
-			resolve()
-		}
-		const onFail = () => {
-			cleanup()
-			reject(new Error("socket closed before open"))
-		}
-		const cleanup = () => {
-			clearTimeout(timer)
-			socket.removeEventListener("open", onOpen)
-			socket.removeEventListener("close", onFail)
-			socket.removeEventListener("error", onFail)
-		}
-		socket.addEventListener("open", onOpen)
-		socket.addEventListener("close", onFail)
-		socket.addEventListener("error", onFail)
-	})
-}
+const messageOf = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error)
 
 /** Transparent wrapper that reports message direction and type without changing traffic. */
 function countingTransport(

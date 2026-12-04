@@ -6,13 +6,14 @@ import { existsSync, readFileSync, statSync } from "node:fs"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { extname, join, normalize, resolve, sep } from "node:path"
 import type { Duplex } from "node:stream"
+import { callOnlyPlugin } from "kkrpc-realtime-kit"
 import { expose } from "kkrpc/streaming"
 import { validationPlugin } from "kkrpc/validation"
 import { webSocketTransport } from "kkrpc/ws"
 import { WebSocketServer, type WebSocket } from "ws"
 import { LIMITS } from "../shared/model.ts"
 import { editorValidators } from "../shared/schemas.ts"
-import { makeApi, type ConnectionContext } from "./api.ts"
+import { makeApi, newConnectionContext, type ConnectionContext } from "./api.ts"
 import { DocStore } from "./doc-store.ts"
 
 export interface EditorServerOptions {
@@ -62,7 +63,8 @@ export async function createEditorServer(options: EditorServerOptions = {}): Pro
 	const wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxInboundPayloadBytes })
 
 	http.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-		const path = new URL(req.url ?? "/", "http://placeholder").pathname
+		const path = pathOf(req)
+		if (path === undefined) return reject(socket, 400)
 		if (path !== "/rpc") return reject(socket, 404)
 		const origin = req.headers.origin
 		if (origin === undefined ? !allowNoOrigin : !allowedOrigins.has(origin))
@@ -73,15 +75,17 @@ export async function createEditorServer(options: EditorServerOptions = {}): Pro
 
 	wss.on("connection", (ws: WebSocket) => {
 		sockets.add(ws)
-		const context: ConnectionContext = {
-			connectionId: `conn-${Math.random().toString(36).slice(2, 10)}`,
-			abort: new AbortController(),
-			ready: false
-		}
+		const context: ConnectionContext = newConnectionContext(
+			`conn-${Math.random().toString(36).slice(2, 10)}`
+		)
 		const api = makeApi({ store, context, connections: () => sockets.size })
 		// The `ws` WebSocket matches kkrpc's WebSocketLike shape at runtime.
 		const transport = webSocketTransport(ws as unknown as Parameters<typeof webSocketTransport>[0])
-		const controller = expose(api, transport, { plugins: [validationPlugin(editorValidators)] })
+		// callOnlyPlugin first: kkrpc core would otherwise also serve get/set/new on any path of
+		// `api`, including __proto__ (prototype pollution). Built per connection from this api object.
+		const controller = expose(api, transport, {
+			plugins: [callOnlyPlugin(api), validationPlugin(editorValidators)]
+		})
 
 		let alive = true
 		ws.on("pong", () => {
@@ -148,14 +152,35 @@ export async function createEditorServer(options: EditorServerOptions = {}): Pro
 	}
 }
 
+const STATUS_TEXT: Record<number, string> = {
+	400: "Bad Request",
+	403: "Forbidden",
+	404: "Not Found",
+	503: "Service Unavailable"
+}
+
+/** The request path, or undefined when the request target cannot be parsed (answer 400). */
+function pathOf(req: IncomingMessage): string | undefined {
+	try {
+		return new URL(req.url ?? "/", "http://placeholder").pathname
+	} catch {
+		return undefined
+	}
+}
+
 function reject(socket: Duplex, status: number): void {
-	const text = status === 403 ? "Forbidden" : status === 503 ? "Service Unavailable" : "Not Found"
+	const text = STATUS_TEXT[status] ?? "Error"
 	socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`)
 	socket.destroy()
 }
 
 function serveStatic(req: IncomingMessage, res: ServerResponse, staticDir?: string): void {
-	const path = new URL(req.url ?? "/", "http://placeholder").pathname
+	const path = pathOf(req)
+	if (path === undefined) {
+		res.writeHead(400, { "content-type": "text/plain" })
+		res.end("bad request")
+		return
+	}
 	if (path === "/healthz") {
 		res.writeHead(200, { "content-type": "application/json" })
 		res.end(JSON.stringify({ ok: true }))

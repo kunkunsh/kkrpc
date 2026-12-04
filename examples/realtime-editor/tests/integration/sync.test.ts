@@ -86,7 +86,7 @@ describe("realtime editor sync over a real WebSocket", () => {
 		expect(b.getSnapshot().metrics.lastIn).toBeLessThan(100)
 	})
 
-	test("after a dropped connection only the missing changes are exchanged", async () => {
+	test("after a disconnect and reconnect only the missing changes are exchanged", async () => {
 		server = await startServer()
 		const a = await open("doc4")
 		const b = await open("doc4")
@@ -101,7 +101,8 @@ describe("realtime editor sync over a real WebSocket", () => {
 		b.connect()
 		await waitFor(() => online(b) && b.ytext.toString() === a.ytext.toString(), "b caught up")
 		expect(b.getSnapshot().metrics.bytesIn - inBefore).toBeLessThan(1024)
-		expect(reconnects).toBeGreaterThanOrEqual(0)
+		// An intentional disconnect and connect is not counted as a reconnect (only drops are).
+		expect(b.getSnapshot().metrics.reconnects).toBe(reconnects)
 	})
 
 	test("offline edits on both sides merge after reconnect", async () => {
@@ -178,8 +179,7 @@ describe("realtime editor sync over a real WebSocket", () => {
 		const a = await open("doc8")
 		a.ytext.insert(0, "safe")
 		await waitFor(() => server.store.text("doc8") === "safe", "server has safe")
-		const api = (a as unknown as { attempt: { api: import("../../src/shared/api.ts").EditorAPI } })
-			.attempt.api
+		const api = a.api!
 		await expect(api.docs.push({ docId: "doc8", update: "!!!not base64" })).rejects.toThrow()
 		await expect(api.docs.push({ docId: "bad id with spaces", update: "AAA=" })).rejects.toThrow()
 		await expect(api.docs.push({ docId: "doc8", update: "/////w==" })).rejects.toThrow() // valid base64, not a Yjs update

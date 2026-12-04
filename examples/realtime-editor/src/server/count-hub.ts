@@ -7,6 +7,10 @@ export class CountHub {
 		return this.count
 	}
 
+	get listenerCount(): number {
+		return this.listeners.size
+	}
+
 	change(delta: number): void {
 		this.count += delta
 		for (const listener of [...this.listeners]) listener(this.count)

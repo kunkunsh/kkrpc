@@ -10,8 +10,14 @@ export const LIMITS = {
 	maxUpdateBytes: 8 * 1024 * 1024,
 	/** WebSocket frame ceiling. Must exceed the base64 form of maxUpdateBytes (x4/3) plus envelope. */
 	maxInboundPayloadBytes: 16 * 1024 * 1024,
-	/** Soft cap: once a document is longer than this, further pushes to it are refused. */
+	/** Soft cap: once a document's visible text is longer than this, further pushes to it are refused. */
 	maxDocChars: 20_000_000,
+	/**
+	 * Hard cap on the total raw bytes of accepted pushes per document, for the life of the server
+	 * (duplicates and deleted text included). This, not maxDocChars, is what bounds a document's memory.
+	 */
+	maxRoomBytes: 64 * 1024 * 1024,
+	/** Documents held in memory at once. Documents with content stay until the server restarts. */
 	maxDocs: 50,
 	maxSubscribers: 200,
 	/** Merge a slow subscriber's pending updates into one when more than this many are waiting. */

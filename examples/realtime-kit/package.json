@@ -1,0 +1,21 @@
+{
+	"name": "kkrpc-realtime-kit",
+	"private": true,
+	"type": "module",
+	"description": "Source-linked helpers shared by the realtime examples. Not published. Candidates for extraction into kkrpc once proven.",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"check-types": "tsc --noEmit",
+		"test": "bun test tests"
+	},
+	"dependencies": {
+		"kkrpc": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/bun": "1.3.14",
+		"typescript": "5.8.2",
+		"ws": "8.21.1"
+	}
+}

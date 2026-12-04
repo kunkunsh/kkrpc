@@ -17,10 +17,10 @@ export function docName(base: string): string {
 }
 
 /** Each client is its own browser context, so anything that syncs between two clients went through the server. */
-export async function openClient(browser: Browser, docId: string): Promise<Page> {
+export async function openClient(browser: Browser, docId: string, query = ""): Promise<Page> {
 	const context = await browser.newContext()
 	const page = await context.newPage()
-	await page.goto(`/?doc=${docId}`)
+	await page.goto(`/?doc=${docId}${query}`)
 	await expect(page.getByTestId("status")).toHaveText("online")
 	return page
 }

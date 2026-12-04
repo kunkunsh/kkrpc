@@ -8,7 +8,15 @@
  *    CSS injection (for example a `url(...)` that makes every reader fetch a tracking URL);
  *  - a malformed cursor position can throw inside the editor plugin.
  * Only `user` {name, color, colorLight} and `cursor` {anchor, head} are accepted, with strict shapes.
- * Each connection may speak for exactly one client id per document (no spoofing other tabs).
+ *
+ * Ownership: each connection may speak for exactly one client id per document, and each client id
+ * is owned by the first live connection that pushed it. Another connection cannot push for an owned
+ * id while that connection is live, and only the owner's departure removes that id's state. Clocks
+ * are bounded (at most `maxClockStep` above the stored clock, or `maxFirstClock` for an id not seen
+ * yet). Not covered: an id whose owner left, including an owner that is reconnecting after a drop,
+ * can be claimed by the next connection that pushes it, and that claimant's clock can then make the
+ * owner's next updates look stale (client ids are random 32-bit numbers, not secrets or identities;
+ * a real deployment would bind cursors to authenticated users or to the hello session).
  */
 import { createDecoder, readVarString, readVarUint } from "lib0/decoding"
 import { applyAwarenessUpdate, encodeAwarenessUpdate, type Awareness } from "y-protocols/awareness"
@@ -17,7 +25,11 @@ export const AWARENESS_LIMITS = {
 	maxUpdateBytes: 2048,
 	maxNameChars: 32,
 	/** Per connection, per rolling second. Cursor drags are coalesced by the client to far fewer. */
-	maxPushesPerSecond: 60
+	maxPushesPerSecond: 60,
+	/** A push may advance a known client's clock by at most this much (a real tab adds 1 per change). */
+	maxClockStep: 100_000,
+	/** The first clock the server accepts for a client id it has not seen yet. */
+	maxFirstClock: 10_000_000
 } as const
 
 export class AwarenessError extends Error {
@@ -169,13 +181,20 @@ export class AwarenessMailbox {
 	}
 }
 
-/** Validate, bind to the connection's client id, rate-limit, then apply. Returns the client id. */
+/**
+ * Validate, rate-limit, check ownership and clock, then apply. Returns the client id.
+ *
+ * `boundClientId` is the id this connection already speaks for (one per connection and document).
+ * `ownerOf` returns the live connection that owns a client id, if any: a push for an id owned by a
+ * different connection is a spoof, even when the pushing connection has no binding yet.
+ */
 export function applyValidatedAwareness(
 	awareness: Awareness,
 	bytes: Uint8Array,
 	connectionId: string,
 	boundClientId: number | undefined,
-	recentPushes: number[]
+	recentPushes: number[],
+	ownerOf: (clientId: number) => string | undefined = () => undefined
 ): number {
 	const now = Date.now()
 	while (recentPushes.length > 0 && now - recentPushes[0]! > 1000) recentPushes.shift()
@@ -191,6 +210,16 @@ export function applyValidatedAwareness(
 	if (boundClientId !== undefined && boundClientId !== entry.clientID) {
 		throw new AwarenessError("awareness_spoof", "a connection may only update its own client")
 	}
+	const owner = ownerOf(entry.clientID)
+	if (owner !== undefined && owner !== connectionId) {
+		throw new AwarenessError("awareness_spoof", "this client id belongs to another connection")
+	}
+	// A clock far ahead would make every later honest update look stale (muting that client).
+	const stored = awareness.meta.get(entry.clientID)?.clock
+	const ceiling =
+		stored === undefined ? AWARENESS_LIMITS.maxFirstClock : stored + AWARENESS_LIMITS.maxClockStep
+	if (entry.clock > ceiling)
+		throw new AwarenessError("invalid_awareness", "awareness clock too far ahead")
 	applyAwarenessUpdate(awareness, bytes, connectionId)
 	return entry.clientID
 }

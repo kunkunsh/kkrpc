@@ -24,6 +24,7 @@
 		"class-variance-authority": "0.7.1",
 		"clsx": "2.1.1",
 		"kkrpc": "workspace:*",
+		"kkrpc-realtime-kit": "workspace:*",
 		"lib0": "0.2.120",
 		"lucide-react": "1.76.0",
 		"react": "19.1.1",

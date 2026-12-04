@@ -100,7 +100,9 @@ function Sections() {
 				<Code sample="errorMethod" caption="A misspelled method" />
 				<p className="text-muted-foreground">
 					Types are erased when the code runs, so the server also checks the same inputs at runtime
-					with the Zod validation plugin.
+					with the Zod validation plugin. kkrpc core currently also serves get, set and new requests
+					on any path of the exposed object, which the validation plugin does not check, so this
+					server puts callOnlyPlugin first: only calls to the API&rsquo;s own functions get through.
 				</p>
 			</section>
 
@@ -159,8 +161,11 @@ function Sections() {
 					</li>
 					<li>A malformed cursor position can throw inside the editor plugin.</li>
 					<li>
-						Each connection may speak for one client id only, so a tab cannot speak for another.
-						Each connection is also limited to 60 updates a second.
+						Each connection may speak for one client id only, and a client id belongs to the first
+						live connection that used it: while that connection is live, no other connection can
+						push for it or remove it. Clocks far ahead of the stored one are refused. Known limit:
+						an id can be claimed while its owner is reconnecting. Each connection is also limited to
+						60 updates a second.
 					</li>
 				</ul>
 				<Code
@@ -226,12 +231,12 @@ function Sections() {
 						[
 							"Wire format",
 							"JSON. Yjs updates travel as base64 inside the RPC message.",
-							"Con, measured: +33% on large transfers; one keystroke is 30 raw bytes but 170 to 265 on the wire (a binary protocol would send about 33). The metrics panel counts raw CRDT bytes."
+							"Con, measured: +33% on large transfers; one keystroke is 30 raw bytes but 170 to 273 on the wire (a binary protocol would send about 33). The metrics panel counts raw CRDT bytes."
 						],
 						[
 							"Streams",
 							"Updates arrive through an AsyncIterable.",
-							"Mixed: a client that stops reading still got about 30 frames before the server paused (measured here), and only updates after that are merged. Memory stays bounded, but test it with your own load."
+							"Mixed: kkrpc's stream credit window is 32 frames, so a client that pulled once can be sent up to 32 frames before the server pauses; only updates after that are merged in its mailbox. Memory per document is capped by the 64 MiB limit on accepted push bytes, counted for the life of the server; test it with your own load."
 						],
 						[
 							"Features",
@@ -251,7 +256,7 @@ function Sections() {
 						[
 							"Production",
 							"This is a demo.",
-							"kkrpc can carry this traffic fine. A product also needs persistence, auth, multi-instance scaling and cursors: build them on this, or use Hocuspocus or y-websocket, which ship them."
+							"kkrpc can carry this traffic. A product also needs persistence, auth and multi-instance scaling: build them on this, or compare the dedicated Yjs providers listed above for what each one ships."
 						]
 					]}
 				/>
@@ -275,8 +280,23 @@ function Sections() {
 						document.
 					</li>
 					<li>
-						Soft size caps: one update may be up to 8 MiB raw, a document stops accepting pushes at
-						20 million characters, and the server holds at most 50 documents and 200 connections.
+						Size caps: one update may be up to 8 MiB raw. A document refuses pushes once it has
+						accepted 64 MiB of updates in total for the life of the server (deleted text included);
+						that is what bounds its memory. The 20-million-character limit is only a soft cap on the
+						visible text.
+					</li>
+					<li>
+						The server holds at most 50 documents and 200 connections. Empty documents nobody has
+						open are freed; a document with text stays until the server restarts.
+					</li>
+					<li>
+						Per connection: one watch of each kind per document, 8 subscriptions in total, and 200
+						push or sync calls a second.
+					</li>
+					<li>
+						Every push is checked before it is applied: only plain text inserts and deletions are
+						accepted. Other shared types, embeds and formatting are refused and never reach the
+						document.
 					</li>
 				</ul>
 			</section>

@@ -1,7 +1,16 @@
 /**
  * Per-connection API facade. Each socket gets its own facade; all facades share one DocStore.
- * The facade is the only way a client reaches documents: there is no generic dispatch.
+ * The facade is the only way a client reaches documents. kkrpc core itself would also serve
+ * `get`/`set`/`new` on any path of this object; `callOnlyPlugin` in create-server.ts refuses those.
+ *
+ * Per-connection limits: one `docs.watch`, one `awareness.watch` and one `watchPresence` per
+ * document, at most `CONNECTION_LIMITS.maxSubscriptions` in total, and a token bucket for
+ * `docs.push` / `docs.sync`.
+ *
+ * Streaming methods register their subscriber when called and wrap the mailbox with
+ * `createSubscription` (kkrpc-realtime-kit): the abort signal closes the mailbox when the socket closes.
  */
+import { createSubscription, LatestValueMailbox, type Closable } from "kkrpc-realtime-kit"
 import type {
 	AwarenessFrame,
 	EditorAPI,
@@ -10,15 +19,76 @@ import type {
 	WatchFrame
 } from "../shared/api.ts"
 import { fromBase64, PROTOCOL_VERSION, toBase64 } from "../shared/model.ts"
-import { AwarenessError, type AwarenessMailbox } from "./awareness.ts"
-import type { CountHub } from "./count-hub.ts"
+import { AwarenessError } from "./awareness.ts"
 import { DocError, type DocStore } from "./doc-store.ts"
-import type { UpdateMailbox } from "./update-mailbox.ts"
+
+export const CONNECTION_LIMITS = {
+	/** Live subscriptions (any kind, any document) per connection. A tab needs 3 per document. */
+	maxSubscriptions: 8,
+	/** Token bucket for docs.push and docs.sync, per connection. */
+	callsPerSecond: 200,
+	callBurst: 400
+} as const
 
 export interface ConnectionContext {
 	connectionId: string
 	abort: AbortController
 	ready: boolean
+	/** Live subscription keys, `${kind}:${docId}`. */
+	subscriptions: Set<string>
+	bucket: { tokens: number; at: number }
+}
+
+export function newConnectionContext(connectionId: string): ConnectionContext {
+	return {
+		connectionId,
+		abort: new AbortController(),
+		ready: false,
+		subscriptions: new Set(),
+		bucket: { tokens: CONNECTION_LIMITS.callBurst, at: Date.now() }
+	}
+}
+
+/** Take one token for docs.push / docs.sync, or throw `rate_limited`. */
+function spendToken(context: ConnectionContext): void {
+	const now = Date.now()
+	const bucket = context.bucket
+	bucket.tokens = Math.min(
+		CONNECTION_LIMITS.callBurst,
+		bucket.tokens + ((now - bucket.at) / 1000) * CONNECTION_LIMITS.callsPerSecond
+	)
+	bucket.at = now
+	if (bucket.tokens < 1) throw new Error("rate_limited: too many document calls")
+	bucket.tokens -= 1
+}
+
+/**
+ * Reserve a subscription slot before anything is created, and give it back when the mailbox
+ * closes (by `return()`, by the stream ending, or by the connection closing).
+ */
+function reserve<T>(context: ConnectionContext, key: string, open: () => Closable<T>): Closable<T> {
+	if (context.subscriptions.has(key))
+		throw new Error(`too_many_subscriptions: already subscribed to ${key}`)
+	if (context.subscriptions.size >= CONNECTION_LIMITS.maxSubscriptions)
+		throw new Error("too_many_subscriptions: subscription limit per connection reached")
+	const mailbox = open()
+	context.subscriptions.add(key)
+	return {
+		next: () => mailbox.next(),
+		close: () => {
+			context.subscriptions.delete(key)
+			mailbox.close()
+		}
+	}
+}
+
+const docErrors = <T>(fn: () => T): T => {
+	try {
+		return fn()
+	} catch (error) {
+		if (error instanceof DocError) throw new Error(`${error.code}: ${error.message}`)
+		throw error
+	}
 }
 
 export interface ApiDeps {
@@ -44,7 +114,11 @@ export function makeApi({ store, context, connections }: ApiDeps): EditorAPI {
 			ping: () => Promise.resolve({ serverTime: new Date().toISOString() }),
 			watchPresence({ docId }) {
 				requireHello()
-				return presenceFrames(store.presence(docId), context)
+				return createSubscription<number, PresenceFrame>({
+					mailbox: reserve(context, `presence:${docId}`, () => presenceMailbox(store, docId)),
+					signal: context.abort.signal,
+					map: (clients: number) => ({ clients })
+				})
 			},
 			metrics(): Promise<ServerMetrics> {
 				const m = store.metrics
@@ -63,10 +137,14 @@ export function makeApi({ store, context, connections }: ApiDeps): EditorAPI {
 		awareness: {
 			watch({ docId }) {
 				requireHello()
-				const mailbox = store.subscribeAwareness(docId, context.connectionId)
-				if (context.abort.signal.aborted) mailbox.close()
-				else context.abort.signal.addEventListener("abort", () => mailbox.close(), { once: true })
-				return awarenessFrames(mailbox)
+				return createSubscription<Uint8Array, AwarenessFrame>({
+					// Registered here, in the same step as the call.
+					mailbox: reserve(context, `awareness:${docId}`, () =>
+						docErrors(() => store.subscribeAwareness(docId, context.connectionId))
+					),
+					signal: context.abort.signal,
+					map: (update) => ({ t: "a" as const, u: toBase64(update) })
+				})
 			},
 			push({ docId, update }) {
 				requireHello()
@@ -83,19 +161,25 @@ export function makeApi({ store, context, connections }: ApiDeps): EditorAPI {
 		docs: {
 			watch({ docId }) {
 				requireHello()
-				// Register synchronously, in the same step as the call: no gap before the first frame.
-				const mailbox = store.subscribe(docId, context.connectionId)
-				if (context.abort.signal.aborted) mailbox.close()
-				else context.abort.signal.addEventListener("abort", () => mailbox.close(), { once: true })
-				return watchFrames(mailbox)
+				return createSubscription<Uint8Array, WatchFrame>({
+					// Registered synchronously, in the same step as the call: no gap before the first frame.
+					mailbox: reserve(context, `docs:${docId}`, () =>
+						docErrors(() => store.subscribe(docId, context.connectionId))
+					),
+					signal: context.abort.signal,
+					first: { t: "ready" as const },
+					map: (update) => ({ t: "u" as const, u: toBase64(update) })
+				})
 			},
 			sync({ docId, sv }) {
 				requireHello()
-				const result = store.sync(docId, fromBase64(sv))
+				spendToken(context)
+				const result = docErrors(() => store.sync(docId, fromBase64(sv)))
 				return Promise.resolve({ update: toBase64(result.update), sv: toBase64(result.sv) })
 			},
 			push({ docId, update }) {
 				requireHello()
+				spendToken(context)
 				try {
 					return Promise.resolve({
 						bytes: store.push(docId, fromBase64(update), context.connectionId)
@@ -110,92 +194,14 @@ export function makeApi({ store, context, connections }: ApiDeps): EditorAPI {
 	}
 }
 
-/** Frames: one `ready`, then merged remote updates. `return()` closes the mailbox. */
-function watchFrames(mailbox: UpdateMailbox): AsyncIterable<WatchFrame> {
-	return {
-		[Symbol.asyncIterator]() {
-			let sentReady = false
-			return {
-				async next(): Promise<IteratorResult<WatchFrame>> {
-					if (!sentReady) {
-						sentReady = true
-						return { done: false, value: { t: "ready" } }
-					}
-					const result = await mailbox.next()
-					if (result.done) return { done: true, value: undefined }
-					return { done: false, value: { t: "u", u: toBase64(result.value) } }
-				},
-				async return(): Promise<IteratorResult<WatchFrame>> {
-					mailbox.close()
-					return { done: true, value: undefined }
-				}
-			}
-		}
-	}
-}
-
-function presenceFrames(count: CountHub, context: ConnectionContext): AsyncIterable<PresenceFrame> {
-	let pending: number | undefined = count.current
-	let wake: ((result: IteratorResult<PresenceFrame>) => void) | undefined
-	let done = false
-	const unsubscribe = count.subscribe((value) => {
-		if (done) return
-		if (wake) {
-			const resolve = wake
-			wake = undefined
-			resolve({ done: false, value: { clients: value } })
-		} else {
-			pending = value
-		}
-	})
-	const close = () => {
-		if (done) return
-		done = true
-		pending = undefined
-		unsubscribe()
-		const resolve = wake
-		wake = undefined
-		resolve?.({ done: true, value: undefined })
-	}
-	if (context.abort.signal.aborted) close()
-	else context.abort.signal.addEventListener("abort", close, { once: true })
-	return {
-		[Symbol.asyncIterator]() {
-			return {
-				next(): Promise<IteratorResult<PresenceFrame>> {
-					if (done) return Promise.resolve({ done: true, value: undefined })
-					if (pending !== undefined) {
-						const value = { clients: pending }
-						pending = undefined
-						return Promise.resolve({ done: false, value })
-					}
-					return new Promise((resolve) => {
-						wake = resolve
-					})
-				},
-				return(): Promise<IteratorResult<PresenceFrame>> {
-					close()
-					return Promise.resolve({ done: true, value: undefined })
-				}
-			}
-		}
-	}
-}
-
-function awarenessFrames(mailbox: AwarenessMailbox): AsyncIterable<AwarenessFrame> {
-	return {
-		[Symbol.asyncIterator]() {
-			return {
-				async next(): Promise<IteratorResult<AwarenessFrame>> {
-					const result = await mailbox.next()
-					if (result.done) return { done: true, value: undefined }
-					return { done: false, value: { t: "a", u: toBase64(result.value) } }
-				},
-				async return(): Promise<IteratorResult<AwarenessFrame>> {
-					mailbox.close()
-					return { done: true, value: undefined }
-				}
-			}
-		}
-	}
+/**
+ * Presence: the latest connection count of the document. The mailbox starts at the current count
+ * (0 for a document nobody has opened, without creating it), and a slow reader only ever sees the
+ * newest one. Unsubscribes when the mailbox closes.
+ */
+function presenceMailbox(store: DocStore, docId: string): LatestValueMailbox<number> {
+	let unsubscribe = () => {}
+	const mailbox = new LatestValueMailbox<number>(undefined, () => unsubscribe())
+	unsubscribe = docErrors(() => store.watchPresence(docId, (value) => mailbox.push(value)))
+	return mailbox
 }
