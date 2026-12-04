@@ -1,0 +1,199 @@
+@import "tailwindcss";
+
+/* shadcn/ui "neutral" tokens, tuned toward a Tailscale-like admin console: quiet surfaces, hairline borders, one blue accent. */
+@custom-variant dark (&:is(.dark *));
+
+:root {
+	--radius: 0.5rem;
+	--background: oklch(0.985 0 0);
+	--foreground: oklch(0.145 0 0);
+	--card: oklch(1 0 0);
+	--card-foreground: oklch(0.145 0 0);
+	--muted: oklch(0.955 0 0);
+	--muted-foreground: oklch(0.45 0 0);
+	--border: oklch(0.905 0 0);
+	--input: oklch(0.905 0 0);
+	--primary: oklch(0.52 0.18 262);
+	--primary-foreground: oklch(0.99 0 0);
+	--accent: oklch(0.955 0 0);
+	--destructive: oklch(0.577 0.245 27.325);
+	--success: oklch(0.6 0.15 150);
+	--warning: oklch(0.72 0.15 75);
+	--ring: oklch(0.52 0.18 262);
+}
+
+.dark {
+	--background: oklch(0.13 0 0);
+	--foreground: oklch(0.96 0 0);
+	--card: oklch(0.17 0 0);
+	--card-foreground: oklch(0.96 0 0);
+	--muted: oklch(0.22 0 0);
+	--muted-foreground: oklch(0.66 0 0);
+	--border: oklch(0.27 0 0);
+	--input: oklch(0.27 0 0);
+	--primary: oklch(0.72 0.14 262);
+	--primary-foreground: oklch(0.15 0 0);
+	--accent: oklch(0.22 0 0);
+	--destructive: oklch(0.704 0.191 22.216);
+	--success: oklch(0.72 0.15 150);
+	--warning: oklch(0.8 0.14 80);
+	--ring: oklch(0.72 0.14 262);
+}
+
+@theme inline {
+	--color-background: var(--background);
+	--color-foreground: var(--foreground);
+	--color-card: var(--card);
+	--color-card-foreground: var(--card-foreground);
+	--color-muted: var(--muted);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-border: var(--border);
+	--color-input: var(--input);
+	--color-primary: var(--primary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-accent: var(--accent);
+	--color-destructive: var(--destructive);
+	--color-success: var(--success);
+	--color-warning: var(--warning);
+	--color-ring: var(--ring);
+	--radius-md: calc(var(--radius) - 2px);
+	--radius-lg: var(--radius);
+	--radius-xl: calc(var(--radius) + 4px);
+	--font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+	--font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+
+	body {
+		@apply bg-background text-foreground antialiased;
+		font-family: var(--font-sans);
+	}
+}
+
+/* Preview typography. Colors come from the shared tokens, so light and dark both follow the theme. */
+.preview {
+	overflow-wrap: anywhere;
+	color: var(--foreground);
+	font-size: 0.95rem;
+	line-height: 1.65;
+}
+
+.preview h1,
+.preview h2,
+.preview h3,
+.preview h4 {
+	font-weight: 600;
+	line-height: 1.25;
+	margin: 1.25em 0 0.5em;
+}
+
+.preview h1 {
+	font-size: 1.6rem;
+}
+
+.preview h2 {
+	font-size: 1.3rem;
+	padding-bottom: 0.25em;
+	border-bottom: 1px solid var(--border);
+}
+
+.preview h3 {
+	font-size: 1.1rem;
+}
+
+.preview h4 {
+	font-size: 1rem;
+}
+
+.preview p,
+.preview ul,
+.preview ol,
+.preview blockquote,
+.preview pre,
+.preview table {
+	margin: 0.75em 0;
+}
+
+.preview ul {
+	list-style: disc;
+	padding-left: 1.5em;
+}
+
+.preview ol {
+	list-style: decimal;
+	padding-left: 1.5em;
+}
+
+.preview li + li {
+	margin-top: 0.25em;
+}
+
+.preview blockquote {
+	border-left: 3px solid var(--border);
+	padding-left: 1em;
+	color: var(--muted-foreground);
+}
+
+.preview code {
+	font-family: var(--font-mono);
+	font-size: 0.85em;
+	background: var(--muted);
+	border-radius: 0.25rem;
+	padding: 0.1em 0.3em;
+}
+
+.preview pre {
+	background: var(--muted);
+	border: 1px solid var(--border);
+	border-radius: 0.5rem;
+	padding: 0.75em 1em;
+	overflow-x: auto;
+	white-space: pre;
+}
+
+.preview pre code {
+	background: none;
+	padding: 0;
+	font-size: 0.85rem;
+}
+
+.preview table {
+	border-collapse: collapse;
+	display: block;
+	max-width: 100%;
+	overflow-x: auto;
+}
+
+.preview th,
+.preview td {
+	border: 1px solid var(--border);
+	padding: 0.35em 0.7em;
+	text-align: left;
+	vertical-align: top;
+}
+
+.preview th {
+	background: var(--muted);
+	font-weight: 600;
+}
+
+.preview a {
+	color: var(--primary);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.preview hr {
+	border: none;
+	border-top: 1px solid var(--border);
+	margin: 1.5em 0;
+}
+
+.preview-block {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 28px;
+}
