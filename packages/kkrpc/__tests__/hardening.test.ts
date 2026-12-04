@@ -290,6 +290,8 @@ describe("path hardening", () => {
 		ref.n = 5
 		await flush()
 		expect(target.n).toBe(1)
+	})
+})
 
 describe("refused requests with stream refs", () => {
 	test("the refusal reply does not wait for each stream release round trip", async () => {
