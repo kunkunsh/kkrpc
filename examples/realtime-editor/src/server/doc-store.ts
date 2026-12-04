@@ -6,8 +6,10 @@
  * Lifetime: a room is created by `docs.watch`, `awareness.watch`, `awareness.push` or `docs.push`
  * (and for seeded ids such as `welcome`). Read-only calls (`docs.sync`, `system.watchPresence`) on
  * an unknown id never create one. A room is freed when nobody is subscribed, no awareness state is
- * left and its text is empty. A room with text stays in memory until the server restarts; that is
- * what `LIMITS.maxDocs` caps.
+ * left and its text is empty. A room with text stays in memory while it is in use; when
+ * `LIMITS.maxDocs` is reached, the idle room (no subscribers, no awareness) that was touched
+ * longest ago is evicted to make space, so abandoned text cannot lock out new documents. Rooms
+ * that are in use and seeded ids are never evicted; if none can go, `too_many_docs` is thrown.
  *
  * Memory per room is bounded by `LIMITS.maxRoomBytes` (total accepted push bytes for the life of
  * the server), not by the visible text length.
@@ -43,6 +45,8 @@ export interface StoreMetrics extends MailboxCounters {
 	pushes: number
 	pushedBytes: number
 	rejectedPushes: number
+	/** Idle rooms dropped to make space for a new document (`LIMITS.maxDocs`). */
+	evictedRooms: number
 }
 
 let foreignRootReported = false
@@ -80,6 +84,8 @@ class DocRoom {
 	private readonly mailboxes = new Set<UpdateMailbox>()
 	/** Raw bytes of every accepted push, the hard memory bound (`LIMITS.maxRoomBytes`). */
 	acceptedBytes = 0
+	/** Last time anything touched this room; the eviction order among idle rooms. */
+	lastTouched = Date.now()
 
 	readonly awareness = new Awareness(this.doc)
 	private readonly awarenessMailboxes = new Set<AwarenessMailbox>()
@@ -121,9 +127,11 @@ class DocRoom {
 	subscribe(connectionId: string): UpdateMailbox {
 		const mailbox = new UpdateMailbox(connectionId, this.counters, (m) => {
 			if (this.mailboxes.delete(m)) this.presence.change(-1)
+			this.lastTouched = Date.now()
 			this.onLeave()
 		})
 		this.mailboxes.add(mailbox)
+		this.lastTouched = Date.now()
 		this.presence.change(1)
 		return mailbox
 	}
@@ -139,6 +147,11 @@ class DocRoom {
 		})
 		this.awarenessMailboxes.add(mailbox)
 		return mailbox
+	}
+
+	/** Nobody is subscribed and no cursor is live: the room can be evicted (its text is lost). */
+	get idle(): boolean {
+		return this.mailboxes.size === 0 && this.awarenessMailboxes.size === 0
 	}
 
 	/** Nobody subscribed, no awareness state and no text: nothing would be lost by freeing it. */
@@ -200,7 +213,8 @@ export class DocStore {
 		bytes: 0,
 		pushes: 0,
 		pushedBytes: 0,
-		rejectedPushes: 0
+		rejectedPushes: 0,
+		evictedRooms: 0
 	}
 
 	constructor(private readonly options: { seed?: Record<string, string> } = {}) {}
@@ -236,7 +250,7 @@ export class DocStore {
 		if (!DOC_ID_PATTERN.test(docId)) throw new DocError("invalid_doc", "invalid document id")
 		let room = this.rooms.get(docId)
 		if (!room) {
-			if (this.rooms.size >= LIMITS.maxDocs)
+			if (this.rooms.size >= LIMITS.maxDocs && !this.evictIdleRoom())
 				throw new DocError("too_many_docs", "document limit reached")
 			room = new DocRoom(this.metrics, this.hub(docId), () => this.freeIfUnused(docId))
 			const seed = this.seedOf(docId)
@@ -244,6 +258,25 @@ export class DocStore {
 			this.rooms.set(docId, room)
 		}
 		return room
+	}
+
+	/** Drop the least recently touched idle, non-seeded room. Returns false when none qualifies. */
+	private evictIdleRoom(): boolean {
+		let victim: [string, DocRoom] | undefined
+		for (const entry of this.rooms) {
+			const [id, candidate] = entry
+			if (!candidate.idle || this.seedOf(id)) continue
+			if (!victim || candidate.lastTouched < victim[1].lastTouched) victim = entry
+		}
+		if (!victim) return false
+		const [id, evicted] = victim
+		this.rooms.delete(id)
+		evicted.destroyAwareness()
+		evicted.doc.destroy()
+		this.metrics.evictedRooms++
+		const hub = this.presenceHubs.get(id)
+		if (hub && hub.listenerCount === 0) this.presenceHubs.delete(id)
+		return true
 	}
 
 	/** Free a room nobody uses and that holds no text, and a presence hub nobody listens to. */
@@ -311,6 +344,7 @@ export class DocStore {
 				throw new DocError("invalid_update", "malformed update")
 			}
 			room.acceptedBytes += update.length
+			room.lastTouched = Date.now()
 			// Defence in depth: the check above should make this impossible. Never freeze the room.
 			if (room.hasForeignRootTypes() && !foreignRootReported) {
 				foreignRootReported = true

@@ -150,8 +150,10 @@ blocks that mount in the viewport, so the e2e test warms up with one edit at the
   pushes with `doc_full`, even if its text is deleted, until the server restarts. The 20-million-character limit (`LIMITS.maxDocChars`) is only a soft cap on the visible text.
 - **Documents in memory.** The server holds at most 50 documents (`LIMITS.maxDocs`) and 200 connections. Read-only calls
   (`docs.sync`, `system.watchPresence`) on an unknown id create nothing. A document is freed when nobody is subscribed,
-  no cursor state is left and its text is empty; a document with text stays until the server restarts, so 50 documents
-  with text fill the server.
+  no cursor state is left and its text is empty. A document with text stays in memory; when the 50-document limit is
+  reached, the idle one (nobody subscribed, no cursor) that was used longest ago is evicted to make room, and its text
+  is lost. Documents in use and the seeded `welcome` document are never evicted, so `too_many_docs` only happens when
+  50 documents are open at once. This is a demo trade-off: a real server would persist documents instead of dropping them.
 - **Per-connection limits.** One `docs.watch`, one `awareness.watch` and one `system.watchPresence` per document, at
   most 8 subscriptions per connection, and at most 200 `docs.push`/`docs.sync` calls per second (burst 400). Beyond
   that, calls fail with `too_many_subscriptions` or `rate_limited`.

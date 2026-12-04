@@ -48,13 +48,31 @@ describe("DocStore", () => {
 		store.destroy()
 	})
 
-	test("more than maxDocs documents throws too_many_docs", () => {
+	test("at maxDocs, the least recently used idle room is evicted for a new document", () => {
 		const store = new DocStore()
-		// Documents with content stay in memory; that is the documented cap.
 		for (let i = 0; i < LIMITS.maxDocs; i++) store.push(`d${i}`, update("x"), "A")
+		expect(store.docCount).toBe(LIMITS.maxDocs)
+		// Touch d0 so d1 is the oldest idle room.
+		store.push("d0", update("y"), "A")
+		store.push("fresh", update("z"), "A")
+		expect(store.docCount).toBe(LIMITS.maxDocs)
+		expect(store.metrics.evictedRooms).toBe(1)
+		expect(store.text("fresh")).toBe("z")
+		expect(store.text("d0")).not.toBe("")
+		expect(store.text("d1")).toBe("")
+		store.destroy()
+	})
+
+	test("rooms in use and the seeded welcome room are never evicted: too_many_docs", () => {
+		const store = new DocStore()
+		store.subscribe("welcome", "A")
+		const mailboxes = []
+		for (let i = 0; i < LIMITS.maxDocs - 1; i++) mailboxes.push(store.subscribe(`d${i}`, "A"))
 		expect(store.docCount).toBe(LIMITS.maxDocs)
 		expect(codeOf(() => store.push("one-too-many", update("x"), "A"))).toBe("too_many_docs")
 		expect(codeOf(() => store.subscribe("one-too-many", "A"))).toBe("too_many_docs")
+		expect(store.metrics.evictedRooms).toBe(0)
+		expect(store.text("welcome")).toBe(SEED_WELCOME)
 		store.destroy()
 	})
 

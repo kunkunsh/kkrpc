@@ -287,7 +287,8 @@ function Sections() {
 					</li>
 					<li>
 						The server holds at most 50 documents and 200 connections. Empty documents nobody has
-						open are freed; a document with text stays until the server restarts.
+						open are freed. At the limit, the idle document used longest ago is dropped to make room
+						(a demo trade-off; a real server would persist it).
 					</li>
 					<li>
 						Per connection: one watch of each kind per document, 8 subscriptions in total, and 200
