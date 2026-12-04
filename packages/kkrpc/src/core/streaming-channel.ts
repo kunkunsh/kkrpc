@@ -10,11 +10,11 @@
 
 import {
 	CALL_OPTIONS,
-	type CallOptions,
 	fromRPCError,
 	NO_VALUE,
 	RPCChannel,
 	RPCTransportClosedError,
+	type CallOptions,
 	type RPCChannelOptions
 } from "./channel.ts"
 import { runErrorHooks, runHandlerHooks, runRequestHooks, runResponseHooks } from "./plugins.ts"
@@ -251,6 +251,8 @@ export class StreamingRPCChannel<
 	/** Decode stream arguments and ensure decoded remote streams are closed on early failure. */
 	protected override async executeRequest(message: RPCRequest): Promise<unknown> {
 		if (!this.expose) throw new Error("No API exposed")
+		// Before any stream ref is decoded, so a refused request creates no stream state.
+		this.assertOperationAllowed(message.op)
 		const state: Record<string, unknown> = {}
 		const decodedStreams: AsyncIterable<unknown>[] = []
 		const requestCtx = {

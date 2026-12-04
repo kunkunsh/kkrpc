@@ -47,6 +47,18 @@ export interface RPCChannelOptions<LocalAPI extends object = object> {
 	enableTransfer?: boolean
 	/** Plugins that run while handling incoming requests. */
 	plugins?: RPCPlugin[]
+	/**
+	 * Operation kinds the remote side may perform on the exposed API. Defaults to all of `call`,
+	 * `get`, `set` and `new`. `["call"]` refuses `get`, `set` and `new`, including the get/set/call
+	 * actions on remote references, and is checked before arguments are decoded and before plugins.
+	 *
+	 * This restricts operation kinds only. It is not a per-method allow-list, not read-only access,
+	 * and calls can still run getters and any method reachable from the exposed object. For an
+	 * untrusted peer, also expose only a plain object of intended functions or add a plugin that
+	 * allows specific method paths. Path segments `__proto__`, `constructor` and `prototype` are
+	 * always refused, so an API cannot use those names remotely.
+	 */
+	operations?: readonly RPCOperation[]
 	/** Optional provider for protocol-level metadata on outgoing request messages. */
 	getMetadata?: () => RPCMessageMetadata | undefined
 	/**
@@ -274,24 +286,71 @@ export function fromRPCError(error: RPCError): Error {
 	return result
 }
 
+const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"])
+const SHARED_PROTOTYPES: unknown[] = [Object.prototype, Function.prototype]
+
+/** Throw when a remote-supplied path segment could reach shared prototypes or built-in members. */
+function assertSafeSegment(holder: object, segment: string): void {
+	if (FORBIDDEN_SEGMENTS.has(segment)) {
+		throw new Error(`Access to "${segment}" is not allowed`)
+	}
+	// Walk to the object that actually owns the property; members that live on the
+	// shared Object/Function prototypes (toString, __defineGetter__, ...) are not API.
+	let owner: object | null = holder
+	while (owner !== null && !Object.hasOwn(owner, segment)) owner = Object.getPrototypeOf(owner)
+	if (owner !== null && SHARED_PROTOTYPES.includes(owner)) {
+		throw new Error(`Access to built-in member "${segment}" is not allowed`)
+	}
+}
+
+/** Reject forbidden names before any getter runs, so a bad tail cannot hide behind a stateful head. */
+function assertNoForbiddenNames(path: readonly string[]): void {
+	for (const segment of path) {
+		if (FORBIDDEN_SEGMENTS.has(segment)) throw new Error(`Access to "${segment}" is not allowed`)
+	}
+}
+
+/** Resolve a path once and return the value together with the object it was read from. */
+export function resolveMember(
+	root: unknown,
+	path: string[]
+): { value: unknown; receiver: unknown } {
+	if (path.length === 0) return { value: root, receiver: undefined }
+	const receiver = getPath(root, path.slice(0, -1))
+	if (receiver === null || receiver === undefined) {
+		throw new Error(`Cannot access ${path[path.length - 1]} on ${String(receiver)}`)
+	}
+	const holder = Object(receiver)
+	const key = path[path.length - 1]
+	assertSafeSegment(holder, key)
+	return { value: Reflect.get(holder, key), receiver }
+}
+
 export function getPath(root: unknown, path: string[]): unknown {
+	assertNoForbiddenNames(path)
 	let current = root
 	for (const segment of path) {
 		if (current === null || current === undefined) {
 			throw new Error(`Cannot access ${segment} on ${String(current)}`)
 		}
-		current = Reflect.get(Object(current), segment)
+		const holder = Object(current)
+		assertSafeSegment(holder, segment)
+		current = Reflect.get(holder, segment)
 	}
 	return current
 }
 
 export function getParent(root: unknown, path: string[]): { parent: object; key: string } {
 	if (path.length === 0) throw new Error("Cannot set empty path")
+	assertNoForbiddenNames(path)
 	const parent = getPath(root, path.slice(0, -1))
 	if (parent === null || parent === undefined) {
 		throw new Error(`Cannot set ${path.join(".")} on ${String(parent)}`)
 	}
-	return { parent: Object(parent), key: path[path.length - 1] }
+	const holder = Object(parent)
+	const key = path[path.length - 1]
+	assertSafeSegment(holder, key)
+	return { parent: holder, key }
 }
 
 /**
@@ -321,6 +380,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	protected timeout: number
 	protected expose?: LocalAPI
 	protected plugins: readonly RPCPlugin[]
+	protected allowedOperations?: ReadonlySet<RPCOperation>
 	protected getMetadata?: () => RPCMessageMetadata | undefined
 
 	/**
@@ -335,6 +395,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	) {
 		this.expose = options.expose
 		this.plugins = options.plugins ?? []
+		if (options.operations) this.allowedOperations = new Set(options.operations)
 		this.getMetadata = options.getMetadata
 		this.onCloseHandler = options.onClose
 		this.onUncaughtError = options.onUncaughtError
@@ -608,6 +669,13 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		pending.resolve(this.decodeValue(value))
 	}
 
+	/** Refuse operations outside `options.operations`. Runs before decoding and before plugins. */
+	protected assertOperationAllowed(operation: RPCOperation): void {
+		if (this.allowedOperations && !this.allowedOperations.has(operation)) {
+			throw new Error(`Operation "${operation}" is not allowed on this channel`)
+		}
+	}
+
 	/** Execute an incoming request and post a protocol response. */
 	protected async handleRequest(message: RPCRequest): Promise<void> {
 		const transfers: Transferable[] = []
@@ -624,6 +692,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	/** Run plugin hooks and invoke the local API for one incoming request. */
 	protected async executeRequest(message: RPCRequest): Promise<unknown> {
 		if (!this.expose) throw new Error("No API exposed")
+		this.assertOperationAllowed(message.op)
 		const state: Record<string, unknown> = {}
 		const requestCtx = {
 			id: message.id,
@@ -675,21 +744,24 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		value?: unknown
 	}): Promise<unknown> {
 		if (!this.expose) throw new Error("No API exposed")
+		// Second check: a plugin may have changed the operation after the pre-decode check.
+		this.assertOperationAllowed(ctx.operation)
 		if (ctx.operation === "ref") {
 			throw new Error("Remote reference operations require kkrpc/remote-refs")
 		}
 		if (ctx.operation === "get") return getPath(this.expose, ctx.path)
 		if (ctx.operation === "set") {
 			const { parent, key } = getParent(this.expose, ctx.path)
-			Reflect.set(parent, key, ctx.value)
+			if (!Reflect.set(parent, key, ctx.value)) {
+				throw new Error(`Cannot set ${ctx.path.join(".")}`)
+			}
 			return true
 		}
-		const target = getPath(this.expose, ctx.path)
+		const { value: target, receiver } = resolveMember(this.expose, ctx.path)
 		if (ctx.operation === "new") {
 			return Reflect.construct(target as new (...args: unknown[]) => unknown, ctx.args)
 		}
 		if (typeof target !== "function") throw new Error(`${ctx.path.join(".")} is not a function`)
-		const receiver = ctx.path.length > 0 ? getPath(this.expose, ctx.path.slice(0, -1)) : undefined
 		return await Reflect.apply(target, receiver, ctx.args)
 	}
 
