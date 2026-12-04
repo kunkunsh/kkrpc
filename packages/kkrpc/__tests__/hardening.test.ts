@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { iframeChildTransportReady, type WindowLike } from "../src/entries/iframe.ts"
 import { RPCChannel } from "../src/entries/mod.ts"
 import type { RPCMessage, Transport } from "../src/entries/mod.ts"
-import { iframeChildTransportReady, type WindowLike } from "../src/entries/iframe.ts"
 import { RPCChannel as RemoteReferenceRPCChannel } from "../src/entries/remote-refs.ts"
 
 class MemoryTransport implements Transport<RPCMessage> {
@@ -48,7 +48,6 @@ describe("onUncaughtError", () => {
 			onUncaughtError: (_error, context) => errors.push(context)
 		})
 		new RPCChannel(serverT, { expose: target })
-
 		;(client.getAPI() as { locked: number }).locked = 5
 		await flush()
 		expect(errors).toHaveLength(1)
@@ -125,5 +124,71 @@ describe("iframe handshake timeout", () => {
 		await expect(
 			iframeChildTransportReady({ sourceWindow, handshakeTimeoutMs: 40 })
 		).rejects.toThrow(/handshake timed out/)
+	})
+})
+
+describe("path hardening", () => {
+	const frame = (op: string, p: string[], extra: object = {}) =>
+		({ t: "q", id: "x", op, p, ...extra }) as unknown as RPCMessage
+
+	async function probe(
+		message: RPCMessage,
+		options: { operations?: ("call" | "get" | "set" | "new")[] } = {},
+		channelCtor: typeof RPCChannel = RPCChannel
+	) {
+		const [attackerT, serverT] = createPair()
+		const responses: any[] = []
+		attackerT.subscribe((m) => responses.push(m))
+		const channel = new channelCtor(serverT, {
+			expose: { greet: () => "hi", data: { n: 1 } },
+			...options
+		})
+		attackerT.send(message)
+		await flush()
+		channel.destroy?.()
+		return responses[0]
+	}
+
+	for (const ctor of [RPCChannel, RemoteReferenceRPCChannel] as const) {
+		test(`set __proto__ cannot pollute Object.prototype (${ctor === RPCChannel ? "core" : "remote-refs"})`, async () => {
+			const res = await probe(
+				frame("set", ["__proto__", "pwnedByRpc"], { v: "yes" }),
+				{},
+				ctor as typeof RPCChannel
+			)
+			expect(({} as any).pwnedByRpc).toBeUndefined()
+			expect(res.e).toBeDefined()
+		})
+	}
+
+	test("nested constructor.prototype set is rejected", async () => {
+		const res = await probe(frame("set", ["greet", "constructor", "prototype", "pwned2"], { v: 1 }))
+		expect(({} as any).pwned2).toBeUndefined()
+		expect(res.e).toBeDefined()
+	})
+
+	test("get constructor.name and call constructor.constructor are rejected", async () => {
+		expect((await probe(frame("get", ["constructor", "name"]))).e).toBeDefined()
+		expect(
+			(await probe(frame("call", ["constructor", "constructor"], { a: ["return 1"] }))).e
+		).toBeDefined()
+	})
+
+	test("built-in Object.prototype members are not reachable", async () => {
+		expect((await probe(frame("call", ["hasOwnProperty"], { a: ["greet"] }))).e).toBeDefined()
+		expect((await probe(frame("call", ["__defineGetter__"], { a: ["x", 1] }))).e).toBeDefined()
+	})
+
+	test("normal calls and property access still work", async () => {
+		expect((await probe(frame("call", ["greet"]))).v).toBe("hi")
+		expect((await probe(frame("get", ["data", "n"]))).v).toBe(1)
+	})
+
+	test("operations allow-list restricts to call", async () => {
+		const opts = { operations: ["call" as const] }
+		expect((await probe(frame("call", ["greet"]), opts)).v).toBe("hi")
+		expect((await probe(frame("get", ["data"]), opts)).e).toBeDefined()
+		expect((await probe(frame("set", ["data", "n"], { v: 2 }), opts)).e).toBeDefined()
+		expect((await probe(frame("new", ["greet"]), opts)).e).toBeDefined()
 	})
 })

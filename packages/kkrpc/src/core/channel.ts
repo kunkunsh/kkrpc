@@ -47,6 +47,12 @@ export interface RPCChannelOptions<LocalAPI extends object = object> {
 	enableTransfer?: boolean
 	/** Plugins that run while handling incoming requests. */
 	plugins?: RPCPlugin[]
+	/**
+	 * Operations the remote side may perform on the exposed API. Defaults to all of
+	 * `call`, `get`, `set` and `new`. Pass `["call"]` to expose methods only, so a
+	 * peer cannot read or overwrite properties or construct classes.
+	 */
+	operations?: readonly RPCOperation[]
 	/** Optional provider for protocol-level metadata on outgoing request messages. */
 	getMetadata?: () => RPCMessageMetadata | undefined
 	/**
@@ -274,13 +280,32 @@ export function fromRPCError(error: RPCError): Error {
 	return result
 }
 
+const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"])
+const SHARED_PROTOTYPES: unknown[] = [Object.prototype, Function.prototype]
+
+/** Throw when a remote-supplied path segment could reach shared prototypes or built-in members. */
+function assertSafeSegment(holder: object, segment: string): void {
+	if (FORBIDDEN_SEGMENTS.has(segment)) {
+		throw new Error(`Access to "${segment}" is not allowed`)
+	}
+	// Walk to the object that actually owns the property; members that live on the
+	// shared Object/Function prototypes (toString, __defineGetter__, ...) are not API.
+	let owner: object | null = holder
+	while (owner !== null && !Object.hasOwn(owner, segment)) owner = Object.getPrototypeOf(owner)
+	if (owner !== null && SHARED_PROTOTYPES.includes(owner)) {
+		throw new Error(`Access to built-in member "${segment}" is not allowed`)
+	}
+}
+
 export function getPath(root: unknown, path: string[]): unknown {
 	let current = root
 	for (const segment of path) {
 		if (current === null || current === undefined) {
 			throw new Error(`Cannot access ${segment} on ${String(current)}`)
 		}
-		current = Reflect.get(Object(current), segment)
+		const holder = Object(current)
+		assertSafeSegment(holder, segment)
+		current = Reflect.get(holder, segment)
 	}
 	return current
 }
@@ -291,7 +316,10 @@ export function getParent(root: unknown, path: string[]): { parent: object; key:
 	if (parent === null || parent === undefined) {
 		throw new Error(`Cannot set ${path.join(".")} on ${String(parent)}`)
 	}
-	return { parent: Object(parent), key: path[path.length - 1] }
+	const holder = Object(parent)
+	const key = path[path.length - 1]
+	assertSafeSegment(holder, key)
+	return { parent: holder, key }
 }
 
 /**
@@ -321,6 +349,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	protected timeout: number
 	protected expose?: LocalAPI
 	protected plugins: readonly RPCPlugin[]
+	protected allowedOperations?: ReadonlySet<RPCOperation>
 	protected getMetadata?: () => RPCMessageMetadata | undefined
 
 	/**
@@ -335,6 +364,7 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	) {
 		this.expose = options.expose
 		this.plugins = options.plugins ?? []
+		if (options.operations) this.allowedOperations = new Set(options.operations)
 		this.getMetadata = options.getMetadata
 		this.onCloseHandler = options.onClose
 		this.onUncaughtError = options.onUncaughtError
@@ -675,6 +705,9 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 		value?: unknown
 	}): Promise<unknown> {
 		if (!this.expose) throw new Error("No API exposed")
+		if (this.allowedOperations && !this.allowedOperations.has(ctx.operation)) {
+			throw new Error(`Operation "${ctx.operation}" is not allowed on this channel`)
+		}
 		if (ctx.operation === "ref") {
 			throw new Error("Remote reference operations require kkrpc/remote-refs")
 		}
