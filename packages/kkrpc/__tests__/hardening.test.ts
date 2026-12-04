@@ -292,3 +292,37 @@ describe("path hardening", () => {
 		expect(target.n).toBe(1)
 	})
 })
+
+describe("refused requests with stream refs", () => {
+	test("the refusal reply does not wait for each stream release round trip", async () => {
+		const { RPCChannel: StreamingChannel } = await import("../src/entries/streaming.ts")
+		const [attackerT, serverT] = createPair()
+		const responses: any[] = []
+		attackerT.subscribe((m) => responses.push(m))
+		const channel = new StreamingChannel(serverT, {
+			expose: {
+				boom: () => {
+					throw new Error("refused")
+				}
+			}
+		})
+		const args = Array.from({ length: 300 }, (_, i) => ({
+			__kkrpc_next_stream__: "async-iterable",
+			id: `s${i}`
+		}))
+		attackerT.send({
+			t: "q",
+			id: "x",
+			op: "call",
+			p: ["boom"],
+			a: args
+		} as unknown as RPCMessage)
+		const started = Date.now()
+		while (!responses.some((m) => m.t === "r" && m.id === "x") && Date.now() - started < 1500) {
+			await new Promise((resolve) => setTimeout(resolve, 10))
+		}
+		expect(responses.find((m) => m.t === "r" && m.id === "x")?.e).toBeDefined()
+		expect(Date.now() - started).toBeLessThan(1000)
+		channel.destroy?.()
+	})
+})
