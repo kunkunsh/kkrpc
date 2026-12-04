@@ -9,15 +9,16 @@
  */
 
 import {
-	type CallOptions,
 	fromRPCError,
 	getParent,
 	getPath,
 	NO_VALUE,
+	resolveMember,
 	RPCChannel,
 	RPCTransportClosedError,
 	toAbortError,
 	toRPCError,
+	type CallOptions,
 	type RPCChannelOptions
 } from "./channel.ts"
 import type { RPCError, RPCMessage, RPCMessageMetadata, RPCRequest } from "./protocol.ts"
@@ -703,6 +704,10 @@ export class RemoteReferenceRPCChannel<
 	private async executeRefRequest(message: RPCRequest): Promise<unknown> {
 		const [refId, action] = message.p
 		if (!refId) throw new Error("Missing remote reference id")
+		// Reference actions follow the channel's operation policy; releasing is lifecycle, always allowed.
+		if (action === "get") this.assertOperationAllowed("get")
+		else if (action === "set") this.assertOperationAllowed("set")
+		else if (action === "call" || action === "apply") this.assertOperationAllowed("call")
 		if (action === "release") {
 			const ref = this.localRefs.get(refId)
 			if (!ref) return true
@@ -755,9 +760,8 @@ export class RemoteReferenceRPCChannel<
 			return true
 		}
 		if (action === "call") {
-			const target = getPath(value, path)
+			const { value: target, receiver } = resolveMember(value, path)
 			if (typeof target !== "function") throw new Error(`${path.join(".")} is not a function`)
-			const receiver = path.length > 0 ? getPath(value, path.slice(0, -1)) : undefined
 			return await Reflect.apply(target, receiver, this.decodeArgs(message.a ?? []))
 		}
 		throw new Error(`Unsupported remote reference operation ${action ?? ""}`)
