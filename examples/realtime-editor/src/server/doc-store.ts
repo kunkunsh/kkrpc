@@ -50,6 +50,8 @@ export interface StoreMetrics extends MailboxCounters {
 }
 
 let foreignRootReported = false
+/** Monotonic touch order: millisecond timestamps tie, which made the eviction order arbitrary. */
+let touchClock = 0
 
 /**
  * True when every struct of a Yjs (v1) update is a plain string insert into the root text type,
@@ -85,7 +87,7 @@ class DocRoom {
 	/** Raw bytes of every accepted push, the hard memory bound (`LIMITS.maxRoomBytes`). */
 	acceptedBytes = 0
 	/** Last time anything touched this room; the eviction order among idle rooms. */
-	lastTouched = Date.now()
+	lastTouched = ++touchClock
 
 	readonly awareness = new Awareness(this.doc)
 	private readonly awarenessMailboxes = new Set<AwarenessMailbox>()
@@ -127,11 +129,11 @@ class DocRoom {
 	subscribe(connectionId: string): UpdateMailbox {
 		const mailbox = new UpdateMailbox(connectionId, this.counters, (m) => {
 			if (this.mailboxes.delete(m)) this.presence.change(-1)
-			this.lastTouched = Date.now()
+			this.lastTouched = ++touchClock
 			this.onLeave()
 		})
 		this.mailboxes.add(mailbox)
-		this.lastTouched = Date.now()
+		this.lastTouched = ++touchClock
 		this.presence.change(1)
 		return mailbox
 	}
@@ -344,7 +346,7 @@ export class DocStore {
 				throw new DocError("invalid_update", "malformed update")
 			}
 			room.acceptedBytes += update.length
-			room.lastTouched = Date.now()
+			room.lastTouched = ++touchClock
 			// Defence in depth: the check above should make this impossible. Never freeze the room.
 			if (room.hasForeignRootTypes() && !foreignRootReported) {
 				foreignRootReported = true
