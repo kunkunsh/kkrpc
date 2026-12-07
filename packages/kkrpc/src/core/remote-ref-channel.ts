@@ -13,6 +13,7 @@ import {
 	getParent,
 	getPath,
 	NO_VALUE,
+	resolveMember,
 	RPCChannel,
 	RPCTransportClosedError,
 	toAbortError,
@@ -41,6 +42,18 @@ export interface RemoteReferenceRPCChannelOptions<LocalAPI extends object = obje
 	extends RPCChannelOptions<LocalAPI> {
 	/** Disable remote references even when using the remote-ref entry. */
 	remoteRefs?: boolean
+	/**
+	 * Automatically pass function values by reference as remote proxies, even if not marked with `proxy()`.
+	 *
+	 * When enabled (the default), any unmarked function encountered during encoding is automatically
+	 * retained and sent as a remote reference envelope. When disabled (`false`), unmarked functions
+	 * throw an `RPCEncodeError`.
+	 *
+	 * Plain data objects and arrays continue to cross by value unless explicitly marked with `proxy()`.
+	 *
+	 * @default true
+	 */
+	autoProxy?: boolean
 }
 
 type RewriteState = {
@@ -125,6 +138,7 @@ export class RemoteReferenceRPCChannel<
 	private remoteProxyRecords = new Set<RemoteProxyRecord>()
 	private readonly remoteProxyOwner = Symbol("kkrpc.remote-ref-channel")
 	private supportsRemoteRefs: boolean
+	private readonly autoProxy: boolean
 
 	constructor(
 		transport: Transport<RPCMessage>,
@@ -133,6 +147,7 @@ export class RemoteReferenceRPCChannel<
 		super(transport, options)
 		this.supportsRemoteRefs =
 			options.remoteRefs !== false && transport.capabilities?.remoteRefs === true
+		this.autoProxy = options.autoProxy ?? true
 	}
 
 	/** Release local bookkeeping and mark decoded remote proxies as unusable. */
@@ -283,10 +298,11 @@ export class RemoteReferenceRPCChannel<
 	}
 
 	/**
-	 * Encode transfer descriptors, pass-back proxies, and explicit `proxy()` markers.
+	 * Encode transfer descriptors, pass-back proxies, and explicit or automatic `proxy()` markers.
 	 *
-	 * Plain arrays/objects are shallow-copied only when a nested explicit marker or
-	 * remote proxy is rewritten. Unmarked function values are rejected so object-mode
+	 * Plain arrays/objects are shallow-copied only when a nested explicit marker,
+	 * remote proxy, or automatically proxied function is rewritten. When `autoProxy`
+	 * is disabled (`false`), unmarked function values are rejected so object-mode
 	 * transports cannot accidentally leak raw same-process references.
 	 */
 	protected override encodeValue(
@@ -318,6 +334,10 @@ export class RemoteReferenceRPCChannel<
 			)
 		}
 		if (typeof value === "function") {
+			if (this.autoProxy) {
+				state.changed = true
+				return this.retainLocalRef("function", value, state, receiver)
+			}
 			throw new RPCEncodeError("Unmarked function values require proxy() with kkrpc/remote-refs")
 		}
 		if (Array.isArray(value)) {
@@ -633,8 +653,9 @@ export class RemoteReferenceRPCChannel<
 			release: async () => {
 				await this.request("ref", [ref.id, "release"])
 			},
-			markReleased() {
+			markReleased: () => {
 				released = true
+				this.remoteProxyRecords.delete(record)
 			}
 		}
 		this.remoteProxyRecords.add(record)
@@ -645,6 +666,7 @@ export class RemoteReferenceRPCChannel<
 	/** Create a path-building object proxy for remote property get/set/method calls. */
 	private createRemoteObject(ref: RemoteRefEnvelope): object {
 		const releaseState = { released: false }
+		const objectRecords = new Set<RemoteProxyRecord>()
 		const request = (
 			action: "get" | "set" | "call",
 			path: string[],
@@ -692,10 +714,15 @@ export class RemoteReferenceRPCChannel<
 				release: async () => {
 					await this.request("ref", [ref.id, "release"])
 				},
-				markReleased() {
+				markReleased: () => {
 					releaseState.released = true
+					for (const childRecord of objectRecords) {
+						this.remoteProxyRecords.delete(childRecord)
+					}
+					objectRecords.clear()
 				}
 			}
+			objectRecords.add(record)
 			this.remoteProxyRecords.add(record)
 			registerRemoteProxy(remoteObject, record)
 			return remoteObject
@@ -707,6 +734,10 @@ export class RemoteReferenceRPCChannel<
 	private async executeRefRequest(message: RPCRequest): Promise<unknown> {
 		const [refId, action] = message.p
 		if (!refId) throw new Error("Missing remote reference id")
+		// Reference actions follow the channel's operation policy; releasing is lifecycle, always allowed.
+		if (action === "get") this.assertOperationAllowed("get")
+		else if (action === "set") this.assertOperationAllowed("set")
+		else if (action === "call" || action === "apply") this.assertOperationAllowed("call")
 		if (action === "release") {
 			const ref = this.localRefs.get(refId)
 			if (!ref) return true
@@ -759,9 +790,8 @@ export class RemoteReferenceRPCChannel<
 			return true
 		}
 		if (action === "call") {
-			const target = getPath(value, path)
+			const { value: target, receiver } = resolveMember(value, path)
 			if (typeof target !== "function") throw new Error(`${path.join(".")} is not a function`)
-			const receiver = path.length > 0 ? getPath(value, path.slice(0, -1)) : undefined
 			return await Reflect.apply(target, receiver, this.decodeArgs(message.a ?? []))
 		}
 		throw new Error(`Unsupported remote reference operation ${action ?? ""}`)

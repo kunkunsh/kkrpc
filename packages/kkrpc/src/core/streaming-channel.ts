@@ -251,6 +251,8 @@ export class StreamingRPCChannel<
 	/** Decode stream arguments and ensure decoded remote streams are closed on early failure. */
 	protected override async executeRequest(message: RPCRequest): Promise<unknown> {
 		if (!this.expose) throw new Error("No API exposed")
+		// Before any stream ref is decoded, so a refused request creates no stream state.
+		this.assertOperationAllowed(message.op)
 		const state: Record<string, unknown> = {}
 		const decodedStreams: AsyncIterable<unknown>[] = []
 		const requestCtx = {
@@ -295,7 +297,9 @@ export class StreamingRPCChannel<
 				await runErrorHooks(this.plugins, errorCtx)
 				caught = errorCtx.error
 			} finally {
-				await this.closeDecodedRemoteStreams(decodedStreams)
+				// Release in the background: each `return` is a round trip with its own timeout, and the
+				// refusal must not wait for them (a request with many stream refs would stall the reply).
+				void this.closeDecodedRemoteStreams(decodedStreams)
 			}
 			throw caught
 		}
@@ -691,13 +695,11 @@ export class StreamingRPCChannel<
 
 	/** Close stream arguments that were decoded for a request that failed early. */
 	private async closeDecodedRemoteStreams(streams: AsyncIterable<unknown>[]): Promise<void> {
-		for (const stream of streams) {
-			try {
-				const result = stream[Symbol.asyncIterator]().return?.()
-				if (result) await result
-			} catch {
-				// Preserve the original request error; cleanup is best-effort once failure handling starts.
-			}
-		}
+		await Promise.allSettled(
+			streams.map(async (stream) => {
+				// Best-effort: the original request error is what the caller sees.
+				await stream[Symbol.asyncIterator]().return?.()
+			})
+		)
 	}
 }
