@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process"
-import { constants } from "node:fs"
+import { constants, readdirSync } from "node:fs"
 import { access, chmod, readdir, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -14,14 +14,45 @@ interface GodotWorkerAPI {
 }
 
 const packageRoot = resolve(import.meta.dir, "..")
+const editorDir = join(packageRoot, "godot", ".editor-4.6.1")
+const godotExecutablePattern = /^godot(?:\.exe|$|.*\.(?:x86_64|arm64|amd64))$/i
+
+function hasLocalGodotExecutable(directory: string): boolean {
+	let entries
+	try {
+		entries = readdirSync(directory, { withFileTypes: true })
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+		throw error
+	}
+	for (const entry of entries) {
+		const entryPath = join(directory, entry.name)
+		if (entry.isDirectory()) {
+			if (hasLocalGodotExecutable(entryPath)) return true
+		} else if (godotExecutablePattern.test(entry.name)) {
+			return true
+		}
+	}
+	return false
+}
+
+const requireGodot = Boolean(process.env.CI || process.env.GODOT_BIN || process.env.RUN_GODOT_TESTS)
+const hasGodot = requireGodot || hasLocalGodotExecutable(editorDir)
 
 async function findGodotExecutable(directory: string): Promise<string | undefined> {
-	for (const entry of await readdir(directory, { withFileTypes: true })) {
+	let entries
+	try {
+		entries = await readdir(directory, { withFileTypes: true })
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+		throw error
+	}
+	for (const entry of entries) {
 		const entryPath = join(directory, entry.name)
 		if (entry.isDirectory()) {
 			const executable = await findGodotExecutable(entryPath)
 			if (executable) return executable
-		} else if (/^godot(?:\.exe|$|.*\.(?:x86_64|arm64|amd64))$/i.test(entry.name)) {
+		} else if (godotExecutablePattern.test(entry.name)) {
 			try {
 				await access(entryPath, constants.X_OK)
 			} catch {
@@ -35,7 +66,7 @@ async function findGodotExecutable(directory: string): Promise<string | undefine
 
 async function getGodotExecutable(): Promise<string> {
 	if (process.env.GODOT_BIN) return process.env.GODOT_BIN
-	const executable = await findGodotExecutable(join(packageRoot, "godot", ".editor-4.6.1"))
+	const executable = await findGodotExecutable(editorDir)
 	if (executable) return executable
 	throw new Error("GodotJS executable not found. Run pnpm --filter kkrpc prepare:godot-js first.")
 }
@@ -180,7 +211,7 @@ async function withWorkerWire(
 	}, maxFrameBytes)
 }
 
-describe("GodotJS stdio transport", () => {
+describe.skipIf(!hasGodot)("GodotJS stdio transport", () => {
 	test("supports real bidirectional RPC and exits when the parent closes stdin", async () => {
 		await withGodotWorker(async (child, exit) => {
 			const api = wrap<GodotWorkerAPI>(
@@ -257,26 +288,36 @@ describe("GodotJS stdio transport", () => {
 	test("supports GodotJS as the parent of a stdio child process", async () => {
 		const executable = await getGodotExecutable()
 		const mainScript = await buildGodotFixture("stdio-main.fixture.js", "stdio-main.js")
-		await importGodotProject(executable)
-		const child = spawn(
-			executable,
-			["--headless", "--path", join(packageRoot, "godot"), "--script", "res://stdio-main.js"],
-			{
-				env: {
-					...process.env,
-					KKRPC_TEST_BUN: process.execPath,
-					KKRPC_TEST_CHILD: join(packageRoot, "godot", "stdio-node-child.fixture.cjs")
-				},
-				stdio: ["ignore", "inherit", "inherit"]
-			}
-		)
-
 		try {
-			const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+			await importGodotProject(executable)
+			const child = spawn(
+				executable,
+				["--headless", "--path", join(packageRoot, "godot"), "--script", "res://stdio-main.js"],
+				{
+					env: {
+						...process.env,
+						KKRPC_TEST_BUN: process.execPath,
+						KKRPC_TEST_CHILD: join(packageRoot, "godot", "stdio-node-child.fixture.cjs")
+					},
+					stdio: ["ignore", "inherit", "inherit"]
+				}
+			)
+			const exit = new Promise<number | null>((resolveExit, rejectExit) => {
 				child.once("error", rejectExit)
 				child.once("exit", resolveExit)
 			})
-			expect(exitCode).toBe(0)
+			void exit.catch(() => {})
+			try {
+				expect(await exit).toBe(0)
+			} finally {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill()
+					await withTimeout(
+						exit.catch(() => null),
+						"parent cleanup"
+					)
+				}
+			}
 		} finally {
 			await rm(mainScript, { force: true })
 		}

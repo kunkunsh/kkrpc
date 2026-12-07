@@ -77,8 +77,10 @@ export interface GodotChildProcessTransportOptions {
 	path: string
 	/** Child process arguments. */
 	args?: string[]
-	/** Observe child stdout lines that are not valid RPC frames. */
+	/** Observe child stdout lines that are not valid RPC frames. An oversized frame is reported as an empty string and a RangeError. */
 	onInvalidFrame?(frame: string, error?: unknown): void
+	/** Maximum bytes in a child stdout frame, excluding LF. Defaults to 1 MiB. */
+	maxFrameBytes?: number
 	/** Poll interval for the non-blocking stdout pipe. Defaults to 4 ms. */
 	pollIntervalMs?: number
 	/** Kill a still-running child when the transport closes. Defaults to true. */
@@ -142,11 +144,13 @@ export function godotStdioTransport(
 	let closed = false
 	const closeListeners = new Set<(reason?: Error) => void>()
 	let remoteClosed = false
+	let closeReason: Error | undefined
 	let reachedEof = false
 
 	const notifyRemoteClose = (reason?: Error) => {
 		if (closed || remoteClosed) return
 		remoteClosed = true
+		closeReason = reason
 		listener = undefined
 		for (const closeListener of [...closeListeners]) closeListener(reason)
 		closeListeners.clear()
@@ -220,7 +224,7 @@ export function godotStdioTransport(
 	return {
 		capabilities: { objectMode: false, transfer: false, remoteRefs: true },
 		send(message) {
-			if (closed) return Promise.reject(new Error("godotStdioTransport is closed"))
+			if (closed || remoteClosed) return Promise.reject(new Error("godotStdioTransport is closed"))
 			try {
 				const line = codec.encode(message).replace(/\n$/, "")
 				godot.print(line)
@@ -245,7 +249,7 @@ export function godotStdioTransport(
 		},
 		onClose(closeListener) {
 			if (remoteClosed) {
-				queueMicrotask(() => closeListener())
+				queueMicrotask(() => closeListener(closeReason))
 				return () => {}
 			}
 			closeListeners.add(closeListener)
@@ -264,6 +268,10 @@ export function godotStdioTransport(
 export function godotChildProcessTransport(
 	options: GodotChildProcessTransportOptions
 ): GodotChildProcessTransport {
+	const maxFrameBytes = options.maxFrameBytes ?? 1024 * 1024
+	if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
+		throw new RangeError("maxFrameBytes must be a positive safe integer")
+	}
 	const godot = options.godot ?? getGodotChildProcessBinding()
 	const result = godot.OS.execute_with_pipe(options.path, options.args ?? [], false)
 	const pipe = result.get("stdio")
@@ -279,14 +287,17 @@ export function godotChildProcessTransport(
 	const pollIntervalMs = options.pollIntervalMs ?? 4
 	let listener: ((message: RPCMessage) => void) | undefined
 	let frameBytes: number[] = []
+	let oversized = false
 	let pollScheduled = false
 	let closed = false
 	let remoteClosed = false
+	let closeReason: Error | undefined
 	const closeListeners = new Set<(reason?: Error) => void>()
 
 	const notifyRemoteClose = (reason?: Error) => {
 		if (closed || remoteClosed) return
 		remoteClosed = true
+		closeReason = reason
 		listener = undefined
 		pipe.close()
 		for (const closeListener of [...closeListeners]) closeListener(reason)
@@ -311,11 +322,25 @@ export function godotChildProcessTransport(
 			for (let index = 0; index < bytes.size(); index++) {
 				const byte = bytes.get(index)
 				if (byte === 10) {
-					const frame = new godot.PackedByteArray(frameBytes).get_string_from_utf8()
-					deliverFrame(frame.replace(/\r$/, ""))
-					frameBytes = []
-				} else {
-					frameBytes.push(byte)
+					if (oversized) {
+						oversized = false
+						options.onInvalidFrame?.(
+							"",
+							new RangeError(`Child stdout frame exceeds ${maxFrameBytes} bytes`)
+						)
+					} else if (frameBytes.length > 0) {
+						if (frameBytes[frameBytes.length - 1] === 13) frameBytes.pop()
+						const frame = new godot.PackedByteArray(frameBytes).get_string_from_utf8()
+						frameBytes = []
+						deliverFrame(frame)
+					}
+				} else if (!oversized) {
+					if (frameBytes.length === maxFrameBytes) {
+						oversized = true
+						frameBytes.length = 0
+					} else {
+						frameBytes.push(byte)
+					}
 				}
 			}
 		}
@@ -326,10 +351,17 @@ export function godotChildProcessTransport(
 		try {
 			consumeAvailable()
 			if (!godot.OS.is_process_running(pid)) {
-				if (frameBytes.length > 0) {
+				if (oversized) {
+					oversized = false
+					options.onInvalidFrame?.(
+						"",
+						new RangeError(`Child stdout frame exceeds ${maxFrameBytes} bytes`)
+					)
+				} else if (frameBytes.length > 0) {
+					if (frameBytes[frameBytes.length - 1] === 13) frameBytes.pop()
 					const frame = new godot.PackedByteArray(frameBytes).get_string_from_utf8()
-					deliverFrame(frame.replace(/\r$/, ""))
 					frameBytes = []
+					deliverFrame(frame)
 				}
 				const exitCode = godot.OS.get_process_exit_code(pid)
 				notifyRemoteClose(
@@ -386,7 +418,7 @@ export function godotChildProcessTransport(
 		},
 		onClose(closeListener) {
 			if (remoteClosed) {
-				queueMicrotask(() => closeListener())
+				queueMicrotask(() => closeListener(closeReason))
 				return () => {}
 			}
 			closeListeners.add(closeListener)

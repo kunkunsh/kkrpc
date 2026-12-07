@@ -50,7 +50,7 @@ function createGodotHarness(input: string) {
 	}
 }
 
-function createGodotChildHarness(chunks: string[]) {
+function createGodotChildHarness(chunks: string[], exitCode = 0) {
 	const scheduled: Array<() => void> = []
 	const writes: string[] = []
 	let running = true
@@ -84,7 +84,7 @@ function createGodotChildHarness(chunks: string[]) {
 					get: (key: "stdio" | "pid") => (key === "stdio" ? pipe : 42)
 				}) as ReturnType<GodotChildProcessBinding["OS"]["execute_with_pipe"]>,
 			is_process_running: () => running,
-			get_process_exit_code: () => 0,
+			get_process_exit_code: () => exitCode,
 			kill: () => {
 				kills++
 			}
@@ -166,6 +166,51 @@ describe("GodotJS stdio transport", () => {
 		runningTransport.close?.()
 		expect(runningHarness.closes).toBe(1)
 		expect(runningHarness.kills).toBe(1)
+	})
+
+	test("discards oversized child stdout frames and resumes at the next frame", () => {
+		const valid: RPCMessage = { t: "r", id: "2", v: "ok" }
+		const wire = JSON.stringify(valid)
+		const limit = new TextEncoder().encode(wire).length
+		const oversized = JSON.stringify({ t: "r", id: "1", v: "too-long-payload" })
+		const harness = createGodotChildHarness([
+			oversized.slice(0, 10),
+			`${oversized.slice(10)}\n${wire}\n`
+		])
+		const invalid: Array<[string, unknown?]> = []
+		const transport = godotChildProcessTransport({
+			path: "child",
+			maxFrameBytes: limit,
+			godot: harness.binding,
+			schedule: (callback) => harness.schedule(callback),
+			onInvalidFrame: (frame, error) => invalid.push([frame, error])
+		})
+		const messages: RPCMessage[] = []
+		transport.subscribe((message) => messages.push(message))
+
+		harness.runNext()
+
+		expect(invalid).toEqual([["", expect.any(RangeError)]])
+		expect(messages).toEqual([valid])
+	})
+
+	test("passes the exit error to late onClose listeners after non-zero child exit", async () => {
+		const harness = createGodotChildHarness([], 7)
+		const transport = godotChildProcessTransport({
+			path: "child",
+			godot: harness.binding,
+			schedule: (callback) => harness.schedule(callback)
+		})
+		transport.subscribe(() => {})
+
+		harness.finish()
+		harness.runNext()
+
+		const reason = await new Promise<Error | undefined>((resolve) => {
+			transport.onClose?.(resolve)
+		})
+		expect(reason).toBeInstanceOf(Error)
+		expect(reason?.message).toContain("code 7")
 	})
 
 	test("reads Godot stdin one frame per scheduled task", () => {
