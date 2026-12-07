@@ -18,6 +18,7 @@ import { StreamingRPCChannel } from "../core/streaming-channel.ts"
 import type { Transport } from "../core/transport.ts"
 import type { Remote, ValidateOneWayAPI } from "../core/types.ts"
 
+export { REMOTE_SET, setProperty } from "../core/channel.ts"
 export { StreamingRPCChannel, StreamingRPCChannel as RPCChannel }
 export type { RPCChannelOptions }
 export type {
@@ -53,7 +54,7 @@ export interface ExposedController<
 	dispose(): void
 }
 
-const channels = new WeakMap<object, StreamingRPCChannel<object, object>>()
+const channels = new WeakMap<object, { destroy(): void }>()
 
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
@@ -61,7 +62,7 @@ export function wrap<RemoteAPI extends object = object>(
 ): Remote<RemoteAPI> {
 	const channel = new StreamingRPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
-	channels.set(api, channel as StreamingRPCChannel<object, object>)
+	channels.set(api, channel)
 	return api
 }
 

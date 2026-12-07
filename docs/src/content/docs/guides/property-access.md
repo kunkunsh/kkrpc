@@ -10,7 +10,7 @@ kkrpc supports direct property access and mutation across RPC boundaries using J
 ## Features
 
 - **Property Getters**: Access remote properties with `await api.property`
-- **Deterministic Setters**: Set remote properties with `await api.property.set(newValue)`
+- **Deterministic Setters**: Set remote properties with `await setProperty(api.property, newValue)`
 - **Direct Assignment**: Set remote properties fire-and-forget with `api.property = value`
 - **Nested Properties**: Deep property access with dot notation `api.nested.deep.property`
 - **Type Safety**: Full TypeScript inference with `readonly RemoteProperty<T>` preventing accidental sync mutation
@@ -23,18 +23,19 @@ Property access is implemented using JavaScript Proxy objects with custom get an
 1. **Property Access**: When you access a property like `api.counter`, a proxy returns another proxy
 2. **Await Trigger**: Using `await api.counter` triggers the proxy's "then" handler
 3. **RPC Message**: This sends a "get" type message to the remote endpoint
-4. **Deterministic Setting**: Calling `await api.counter.set(42)` sends a "set" request and awaits the remote result
+4. **Deterministic Setting**: Calling `await setProperty(api.counter, 42)` sends a "set" request and awaits the remote result
 5. **Direct Assignment**: Direct assignment like `(api as any).counter = 42` triggers the proxy's set trap
 
-### Deterministic `set()` vs Direct Assignment
+### Deterministic `setProperty()` vs Direct Assignment
 
 kkrpc provides two ways to mutate remote properties:
 
-1. **`await api.property.set(newValue)` (Recommended)**:
+1. **`await setProperty(api.property, newValue)` (Recommended)**:
 
    - Returns a `Promise<void>` that settles when the remote host completes the assignment.
-   - Throws or rejects if validation fails or the remote setter throws.
-   - TypeScript types automatically treat leaf properties as `readonly RemoteProperty<T>` which exposes `.set(newValue)` and prevents accidental direct assignment.
+   - Throws or rejects if validation fails, the remote property is frozen/non-writable, or the remote setter throws.
+   - Uses a collision-free internal symbol so real API methods named `set` (e.g. `api.config.set("theme", "dark")`) continue to work untouched.
+   - TypeScript types automatically treat leaf properties as `readonly RemoteProperty<T>`, which prevents accidental direct assignment and lets `setProperty()` infer the exact value type.
 
 2. **Direct assignment `api.property = value`**:
    - Assignment is **fire-and-forget**: returns immediately and does not wait for the remote set to complete.
@@ -105,6 +106,8 @@ export const apiImplementation: API = {
 ### Property Access Examples
 
 ```typescript
+import { RPCChannel, setProperty } from "kkrpc"
+
 const rpc = new RPCChannel<object, API>(transport)
 const api = rpc.getAPI()
 
@@ -119,11 +122,11 @@ console.log(theme) // "light"
 console.log(notificationsEnabled) // true
 console.log(dbConnections) // 0
 
-// Property setters (deterministic with set)
-await api.counter.set(42)
-await api.config.theme.set("dark")
-await api.config.notifications.sound.set(true)
-await api.database.connectionCount.set(5)
+// Property setters (deterministic with setProperty)
+await setProperty(api.counter, 42)
+await setProperty(api.config.theme, "dark")
+await setProperty(api.config.notifications.sound, true)
+await setProperty(api.database.connectionCount, 5)
 
 // Verify changes
 console.log(await api.counter) // 42
@@ -145,8 +148,8 @@ const status = await api.status
 const connectionCount = await api.database.connectionCount
 
 // Set properties deterministically
-await api.status.set("connected")
-await api.database.connectionCount.set(10)
+await setProperty(api.status, "connected")
+await setProperty(api.database.connectionCount, 10)
 ```
 
 ## Advanced Usage

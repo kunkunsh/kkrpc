@@ -12,6 +12,7 @@ import {
 	CALL_OPTIONS,
 	fromRPCError,
 	NO_VALUE,
+	REMOTE_SET,
 	RPCChannel,
 	RPCTransportClosedError,
 	type CallOptions,
@@ -201,6 +202,11 @@ export class StreamingRPCChannel<
 					if (path.length === 0) return undefined
 					const promise = this.request("get", path, undefined, NO_VALUE, callOptions)
 					return promise.then.bind(promise)
+				}
+				if (property === REMOTE_SET) {
+					if (path.length === 0) return undefined
+					return (newValue: unknown) =>
+						this.request("set", path, undefined, newValue, callOptions).then(() => undefined)
 				}
 				if (property === Symbol.asyncIterator && path.length > 0) {
 					return () =>

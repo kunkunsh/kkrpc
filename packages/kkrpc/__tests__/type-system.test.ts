@@ -71,9 +71,11 @@ describe("Remote<T> automatic promisification", () => {
 		>
 	})
 
-	test("promisifies constructor signatures", () => {
+	test("promisifies constructor signatures without double-wrapping existing Promise returns", () => {
+		type RemoteWidget = { name: string }
 		type LocalAPI = {
 			Widget: new (name: string) => { name: string; run(): void }
+			AsyncWidget: new (name: string) => Promise<RemoteWidget>
 		}
 
 		type RemoteAPI = Remote<LocalAPI>
@@ -83,6 +85,28 @@ describe("Remote<T> automatic promisification", () => {
 
 		type _testConstructorReturn = Expect<
 			Instance extends Promise<{ name: string; run: () => Promise<void> }> ? true : false
+		>
+
+		type AsyncInstance = InstanceType<RemoteAPI["AsyncWidget"]>
+		type _testAsyncConstructorReturn = Expect<Equal<AsyncInstance, Promise<RemoteWidget>>>
+	})
+
+	test("handles optional methods cleanly and keeps RemoteProperty free of .catch/.finally", () => {
+		type LocalAPI = {
+			count: number
+			optionalMethod?: (x: string) => number
+		}
+
+		type RemoteAPI = Remote<LocalAPI>
+
+		type _testOptionalMethod = Expect<
+			Equal<RemoteAPI["optionalMethod"], ((x: string) => Promise<number>) | undefined>
+		>
+		type _testNoCatch = Expect<
+			Equal<"catch" extends keyof RemoteProperty<number> ? true : false, false>
+		>
+		type _testNoFinally = Expect<
+			Equal<"finally" extends keyof RemoteProperty<number> ? true : false, false>
 		>
 	})
 })
@@ -157,6 +181,48 @@ describe("HTTP expose API constraints", () => {
 		type OptsCallback = Parameters<Validated["process"]>[0]["onProgress"]
 		type _testHttp2 = Expect<Equal<OptsCallback, HttpCallbackError>>
 	})
+	test("preserves built-in/array properties and validates optional methods", () => {
+		type APIWithBuiltinsAndOptional = {
+			createdAt: Date
+			tags: string[]
+			lookup: Map<string, number>
+			optionalValid?: (cb: () => void) => void
+			optionalInvalid?: (cb: () => number) => void
+		}
+
+		type OneWayValidated = ValidateOneWayAPI<APIWithBuiltinsAndOptional>
+		type _oneWayDate = Expect<Equal<OneWayValidated["createdAt"], Date>>
+		type _oneWayArray = Expect<Equal<OneWayValidated["tags"], string[]>>
+		type _oneWayMap = Expect<Equal<OneWayValidated["lookup"], Map<string, number>>>
+		type _oneWayOptValid = Expect<
+			Equal<OneWayValidated["optionalValid"], ((cb: () => void) => void) | undefined>
+		>
+		type _oneWayOptInvalid = Expect<
+			Equal<
+				ReturnType<Parameters<NonNullable<OneWayValidated["optionalInvalid"]>>[0]>,
+				OneWayCallbackError
+			>
+		>
+
+		type BiDirValidated = ValidateBiDirectionalAPI<APIWithBuiltinsAndOptional>
+		type _biDirDate = Expect<Equal<BiDirValidated["createdAt"], Date>>
+		type _biDirArray = Expect<Equal<BiDirValidated["tags"], string[]>>
+		type _biDirMap = Expect<Equal<BiDirValidated["lookup"], Map<string, number>>>
+		type _biDirOptInvalid = Expect<
+			Equal<
+				ReturnType<Parameters<NonNullable<BiDirValidated["optionalInvalid"]>>[0]>,
+				BiDirectionalCallbackError
+			>
+		>
+
+		type HttpValidated = ValidateHttpAPI<APIWithBuiltinsAndOptional>
+		type _httpDate = Expect<Equal<HttpValidated["createdAt"], Date>>
+		type _httpArray = Expect<Equal<HttpValidated["tags"], string[]>>
+		type _httpMap = Expect<Equal<HttpValidated["lookup"], Map<string, number>>>
+		type _httpOptInvalid = Expect<
+			Equal<Parameters<NonNullable<HttpValidated["optionalInvalid"]>>[0], HttpCallbackError>
+		>
+	})
 })
 
 describe("Runtime integration with Remote<T> and expose constraints", () => {
@@ -192,7 +258,7 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 			}
 		}
 
-		const { RPCChannel } = await import("../src/entries/mod.ts")
+		const { RPCChannel, setProperty } = await import("../src/entries/mod.ts")
 		const server = new RPCChannel(transportB, { expose: syncAPI })
 		const client = new RPCChannel<object, SyncAPI>(transportA)
 
@@ -205,11 +271,11 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 		const echoResult: Promise<string> = remote.echo("hello")
 		expect(await echoResult).toBe("hello")
 
-		const counterVal: Promise<number> = remote.counter
+		const counterVal: PromiseLike<number> = remote.counter
 		expect(await counterVal).toBe(10)
 
-		// Test set on remote property
-		await remote.counter.set(25)
+		// Test setProperty on remote property
+		expect(await setProperty(remote.counter, 25)).toBeUndefined()
 		expect(await remote.counter).toBe(25)
 		expect(syncAPI.counter).toBe(25)
 

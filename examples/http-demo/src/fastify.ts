@@ -1,12 +1,12 @@
-import { apiImplementationNested } from "@kksh/demo-api"
 import Fastify from "fastify"
 import { createHttpHandler } from "kkrpc/http"
+import { httpDemoApi } from "./api"
 
 const app = Fastify({
 	logger: true
 })
 
-const handler = createHttpHandler(apiImplementationNested)
+const handler = createHttpHandler(httpDemoApi)
 
 // Add content type parser for raw body
 app.addContentTypeParser("application/json", { parseAs: "string" }, function (_, body, done) {

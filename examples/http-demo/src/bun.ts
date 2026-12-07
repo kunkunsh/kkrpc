@@ -1,7 +1,7 @@
-import { apiImplementationNested } from "@kksh/demo-api"
 import { createHttpHandler } from "kkrpc/http"
+import { httpDemoApi } from "./api"
 
-const handler = createHttpHandler(apiImplementationNested)
+const handler = createHttpHandler(httpDemoApi)
 
 Bun.serve({
 	port: 3000,

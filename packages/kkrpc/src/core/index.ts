@@ -36,9 +36,11 @@ export type {
 	ValidateOneWayParam
 } from "./types.ts"
 export {
+	REMOTE_SET,
 	RPCCallbackReleasedError,
 	releaseCallback,
 	RPCTransportClosedError,
+	setProperty,
 	withCallOptions
 } from "./channel.ts"
 export { transfer } from "./transfer.ts"
@@ -83,7 +85,7 @@ export interface ExposedController<
 	dispose(): void
 }
 
-const channels = new WeakMap<object, RPCChannel<object, object>>()
+const channels = new WeakMap<object, { destroy(): void }>()
 
 /**
  * Create a typed proxy for a remote API exposed on the other side of a transport.
@@ -105,7 +107,7 @@ export function wrap<RemoteAPI extends object = object>(
 ): Remote<RemoteAPI> {
 	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
-	channels.set(api, channel as RPCChannel<object, object>)
+	channels.set(api, channel)
 	return api
 }
 

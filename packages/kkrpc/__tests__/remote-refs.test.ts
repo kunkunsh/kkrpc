@@ -18,6 +18,7 @@ import {
 	releaseProxy,
 	RPCChannel,
 	RPCRemoteReferenceReleasedError,
+	setProperty,
 	wrap,
 	type Remote,
 	type RPCMessage,
@@ -279,12 +280,63 @@ describe("remote references", () => {
 		const remoteCounter = await client.getAPI().getCounter()
 		expect(await remoteCounter.value).toBe(1)
 		expect(await remoteCounter.inc(4)).toBe(5)
-		await remoteCounter.value.set(10)
+		expect(await setProperty(remoteCounter.value, 10)).toBeUndefined()
 		expect(counter.value).toBe(10)
 
 		await releaseProxy(remoteCounter)
 		await expect(remoteCounter.inc(1)).rejects.toThrow(RPCRemoteReferenceReleasedError)
 
+		client.destroy()
+		server.destroy()
+	})
+
+	test("methods named set work at root, nested paths, and explicit object proxies alongside setProperty()", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		const values = new Map<string, string>()
+		const objectStore = {
+			count: 1,
+			frozen: Object.freeze({ count: 1 }),
+			set(key: string, value: string) {
+				values.set(`proxy:${key}`, value)
+				return `proxy:${key}=${value}`
+			}
+		}
+		const serverAPI = {
+			set(key: string, value: string) {
+				values.set(`root:${key}`, value)
+				return `root:${key}=${value}`
+			},
+			config: {
+				set(key: string, value: string) {
+					values.set(`config:${key}`, value)
+					return `config:${key}=${value}`
+				}
+			},
+			getStore: () => proxy(objectStore)
+		}
+		const server = new RPCChannel<typeof serverAPI, object>(serverTransport, { expose: serverAPI })
+		const client = new RPCChannel<
+			object,
+			{
+				set(key: string, value: string): string
+				config: { set(key: string, value: string): string }
+				getStore(): Promise<Remote<typeof objectStore>>
+			}
+		>(clientTransport)
+		const remote = client.getAPI()
+
+		expect(await remote.set("theme", "dark")).toBe("root:theme=dark")
+		expect(await remote.config.set("theme", "dark")).toBe("config:theme=dark")
+
+		const remoteStore = await remote.getStore()
+		expect(await remoteStore.set("theme", "dark")).toBe("proxy:theme=dark")
+		expect(await setProperty(remoteStore.count, 42)).toBeUndefined()
+		expect(objectStore.count).toBe(42)
+		await expect(setProperty(remoteStore.frozen.count, 2)).rejects.toThrow(
+			/Cannot set remote reference property frozen\.count/
+		)
+
+		await releaseProxy(remoteStore)
 		client.destroy()
 		server.destroy()
 	})

@@ -1,9 +1,9 @@
-import { apiImplementationNested } from "@kksh/demo-api"
 import express from "express"
 import { createHttpHandler } from "kkrpc/http"
+import { httpDemoApi } from "./api"
 
 const app = express()
-const handler = createHttpHandler(apiImplementationNested)
+const handler = createHttpHandler(httpDemoApi)
 
 // Parse raw body
 app.use(express.text({ type: "application/json" }))

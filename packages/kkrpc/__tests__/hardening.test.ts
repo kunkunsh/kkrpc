@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { iframeChildTransportReady, type WindowLike } from "../src/entries/iframe.ts"
-import { RPCChannel } from "../src/entries/mod.ts"
+import { RPCChannel, setProperty } from "../src/entries/mod.ts"
 import type { RPCMessage, Transport } from "../src/entries/mod.ts"
 import { proxy, RPCChannel as RemoteReferenceRPCChannel } from "../src/entries/remote-refs.ts"
 
@@ -55,7 +55,7 @@ describe("onUncaughtError", () => {
 		expect(errors[0].path).toEqual(["locked"])
 	})
 
-	test("set rejects when remote set fails", async () => {
+	test("setProperty rejects when remote set fails", async () => {
 		const [clientT, serverT] = createPair()
 		const target = {} as { locked: number }
 		Object.defineProperty(target, "locked", {
@@ -67,7 +67,24 @@ describe("onUncaughtError", () => {
 		})
 		const client = new RPCChannel<object, { locked: number }>(clientT)
 		new RPCChannel(serverT, { expose: target })
-		await expect(client.getAPI().locked.set(5)).rejects.toThrow("cannot set locked")
+		await expect(setProperty(client.getAPI().locked, 5)).rejects.toThrow("cannot set locked")
+	})
+
+	test("setProperty rejects on frozen properties for both core and remote-refs", async () => {
+		for (const ChannelCtor of [RPCChannel, RemoteReferenceRPCChannel] as const) {
+			const [clientT, serverT] = createPair()
+			const target = { count: 1, frozen: Object.freeze({ count: 1 }) }
+			const client = new ChannelCtor<object, typeof target>(clientT)
+			const server = new ChannelCtor<typeof target, object>(serverT, { expose: target })
+			const remote = client.getAPI()
+
+			expect(await setProperty(remote.count, 42)).toBeUndefined()
+			expect(target.count).toBe(42)
+			await expect(setProperty(remote.frozen.count, 2)).rejects.toThrow(/Cannot set frozen\.count/)
+
+			client.destroy()
+			server.destroy()
+		}
 	})
 
 	test("reports a throwing callback invocation", async () => {

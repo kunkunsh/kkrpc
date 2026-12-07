@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { dispose, expose, RPCChannel, transfer, wrap } from "../src/entries/mod.ts"
+import { dispose, expose, RPCChannel, setProperty, transfer, wrap } from "../src/entries/mod.ts"
 import type { RPCMessage, RPCStreamRequest, Transport } from "../src/entries/mod.ts"
 import { RPCChannel as StreamingRPCChannel } from "../src/entries/streaming.ts"
 
@@ -127,7 +127,7 @@ describe("stable core RPC", () => {
 
 		expect(await api.math.add(2, 3)).toBe(15)
 		expect(await api.config.name).toBe("initial")
-		await api.config.name.set("updated")
+		expect(await setProperty(api.config.name, "updated")).toBeUndefined()
 		expect(serverAPI.config.name).toBe("updated")
 		expect(await api.counter.getValue()).toBe(1)
 		const widget = await new api.Widget("demo")
@@ -153,6 +153,44 @@ describe("stable core RPC", () => {
 		expect(a.closed).toBe(true)
 		controller.dispose()
 		expect(b.closed).toBe(true)
+	})
+
+	test("methods named set work at root and nested paths alongside setProperty()", async () => {
+		const [a, b] = createPair()
+		const store = new Map<string, string>()
+		const serverAPI = {
+			count: 1,
+			frozen: Object.freeze({ count: 1 }),
+			set(key: string, value: string) {
+				store.set(`root:${key}`, value)
+				return `${key}=${value}`
+			},
+			config: {
+				set(key: string, value: string) {
+					store.set(`config:${key}`, value)
+					return `config:${key}=${value}`
+				}
+			}
+		}
+		const server = new RPCChannel<typeof serverAPI, object>(b, { expose: serverAPI })
+		const client = new RPCChannel<object, typeof serverAPI>(a)
+		const remote = client.getAPI()
+
+		expect(await remote.set("theme", "dark")).toBe("theme=dark")
+		expect(await remote.config.set("theme", "dark")).toBe("config:theme=dark")
+		expect(store.get("root:theme")).toBe("dark")
+		expect(store.get("config:theme")).toBe("dark")
+
+		expect(await setProperty(remote.count, 42)).toBeUndefined()
+		expect(serverAPI.count).toBe(42)
+		expect(await remote.count).toBe(42)
+
+		await expect(setProperty(remote.frozen.count, 2)).rejects.toThrow(/Cannot set frozen\.count/)
+		await expect(setProperty({} as any, 1)).rejects.toThrow(TypeError)
+		await expect(setProperty(remote as any, 1)).rejects.toThrow(TypeError)
+
+		client.destroy()
+		server.destroy()
 	})
 
 	test("does not send async responses after destroy", async () => {

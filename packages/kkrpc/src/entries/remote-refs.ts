@@ -23,6 +23,7 @@ import {
 import type { Transport } from "../core/transport.ts"
 import type { Remote, ValidateBiDirectionalAPI } from "../core/types.ts"
 
+export { REMOTE_SET, setProperty } from "../core/channel.ts"
 export { RemoteReferenceRPCChannel, RemoteReferenceRPCChannel as RPCChannel }
 export type {
 	RemoteReferenceRPCChannelOptions,
@@ -68,7 +69,7 @@ export interface ExposedController<
 	dispose(): void
 }
 
-const channels = new WeakMap<object, RemoteReferenceRPCChannel<object, object>>()
+const channels = new WeakMap<object, { destroy(): void }>()
 
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
@@ -76,7 +77,7 @@ export function wrap<RemoteAPI extends object = object>(
 ): Remote<RemoteAPI> {
 	const channel = new RemoteReferenceRPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
-	channels.set(api, channel as RemoteReferenceRPCChannel<object, object>)
+	channels.set(api, channel)
 	return api
 }
 

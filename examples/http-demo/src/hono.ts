@@ -1,8 +1,8 @@
-import { apiImplementationNested } from "@kksh/demo-api"
 import { Hono } from "hono"
 import { createHttpHandler } from "kkrpc/http"
+import { httpDemoApi } from "./api"
 
-const handler = createHttpHandler(apiImplementationNested)
+const handler = createHttpHandler(httpDemoApi)
 
 const app = new Hono()
 

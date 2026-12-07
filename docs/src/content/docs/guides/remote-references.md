@@ -127,13 +127,15 @@ console.log(await counter.get())
 console.log(await counter.add(5))
 ```
 
-Remote object handles provide deterministic property setters via `.set(newValue)`:
+Remote object handles support deterministic property setters via `setProperty()`:
 
 ```ts
-await counter.value.set(10)
+import { setProperty } from "kkrpc/remote-refs"
+
+await setProperty(counter.value, 10)
 ```
 
-Calling `.set()` sends an asynchronous `set` request to the owner endpoint and awaits its confirmation. This avoids silent failures from fire-and-forget assignment expressions and ensures the remote value has been updated before subsequent operations execute.
+Calling `setProperty()` sends an asynchronous `set` request to the owner endpoint and awaits its confirmation. This avoids silent failures from fire-and-forget assignment expressions, keeps real API methods named `set` working without collision, and ensures the remote value has been updated before subsequent operations execute.
 
 Treat explicit object proxies as an API design decision, not as a serialization shortcut. Do not proxy DOM events, DOM nodes, request objects, host internals, or other sensitive capability-bearing objects unless the trust boundary is explicitly designed for that exposure.
 
