@@ -49,7 +49,7 @@ export {
 	proxy,
 	releaseProxy
 } from "../core/remote-ref.ts"
-export type { RemoteRefEnvelope, RemoteRefKind } from "../core/remote-ref.ts"
+export type { ProxyMarked, RemoteRefEnvelope, RemoteRefKind } from "../core/remote-ref.ts"
 export { transfer } from "../core/transfer.ts"
 export type {
 	RPCError,
@@ -79,6 +79,16 @@ export function wrap<RemoteAPI extends object = object>(
 	const api = channel.getAPI()
 	channels.set(api, channel)
 	return api
+}
+
+export function wrapRaw<RemoteAPI extends object = object>(
+	transport: Transport<RPCMessage>,
+	options: Omit<RemoteReferenceRPCChannelOptions<object>, "expose"> = {}
+): RemoteAPI {
+	const channel = new RemoteReferenceRPCChannel<object, RemoteAPI>(transport, options)
+	const api = channel.getAPI()
+	channels.set(api, channel)
+	return api as unknown as RemoteAPI
 }
 
 export function expose<

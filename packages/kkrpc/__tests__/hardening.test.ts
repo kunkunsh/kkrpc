@@ -87,6 +87,30 @@ describe("onUncaughtError", () => {
 		}
 	})
 
+	test("setProperty updates writable properties and rejects on frozen properties for kkrpc/streaming", async () => {
+		const {
+			dispose,
+			expose,
+			setProperty: streamingSetProperty,
+			wrap
+		} = await import("../src/entries/streaming.ts")
+		const [clientT, serverT] = createPair()
+		const target = { count: 1, frozen: Object.freeze({ count: 1 }) }
+		const server = expose(target, serverT)
+		const remote = wrap<typeof target>(clientT)
+
+		expect(await remote.count).toBe(1)
+		expect(await streamingSetProperty(remote.count, 42)).toBeUndefined()
+		expect(target.count).toBe(42)
+		expect(await remote.count).toBe(42)
+		await expect(streamingSetProperty(remote.frozen.count, 2)).rejects.toThrow(
+			/Cannot set frozen\.count/
+		)
+
+		dispose(remote)
+		server.dispose()
+	})
+
 	test("reports a throwing callback invocation", async () => {
 		const [clientT, serverT] = createPair()
 		const errors: Array<{ kind: string }> = []

@@ -112,6 +112,24 @@ export function wrap<RemoteAPI extends object = object>(
 }
 
 /**
+ * Create an un-transformed proxy for a remote API where `RemoteAPI` is already
+ * typed as the exact client interface (escape hatch for generic methods,
+ * overloads, or direct property assignment).
+ *
+ * The returned proxy is registered for disposal, so `dispose(proxy)` tears down
+ * the underlying channel.
+ */
+export function wrapRaw<RemoteAPI extends object = object>(
+	transport: Transport<RPCMessage>,
+	options: Omit<RPCChannelOptions<object>, "expose"> = {}
+): RemoteAPI {
+	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
+	const api = channel.getAPI()
+	channels.set(api, channel)
+	return api as unknown as RemoteAPI
+}
+
+/**
  * Expose a local API object on a transport.
  *
  * The returned controller can also access the remote side through `channel.getAPI()`

@@ -66,6 +66,16 @@ export function wrap<RemoteAPI extends object = object>(
 	return api
 }
 
+export function wrapRaw<RemoteAPI extends object = object>(
+	transport: Transport<RPCMessage>,
+	options: Omit<RPCChannelOptions<object>, "expose"> = {}
+): RemoteAPI {
+	const channel = new StreamingRPCChannel<object, RemoteAPI>(transport, options)
+	const api = channel.getAPI()
+	channels.set(api, channel)
+	return api as unknown as RemoteAPI
+}
+
 export function expose<
 	LocalAPI extends ValidateOneWayAPI<LocalAPI>,
 	RemoteAPI extends object = object

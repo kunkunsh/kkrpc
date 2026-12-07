@@ -10,6 +10,7 @@ import type {
 	OneWayCallbackError,
 	Remote,
 	RemoteProperty,
+	RemoteValue,
 	ValidateBiDirectionalAPI,
 	ValidateHttpAPI,
 	ValidateOneWayAPI
@@ -370,5 +371,137 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 
 		client.destroy()
 		server.destroy()
+	})
+
+	test("preserves optional parameters in ValidateOneWayAPI, ValidateBiDirectionalAPI, and ValidateHttpAPI", async () => {
+		type SearchAPI = {
+			search(query?: string, limit?: number): string[]
+		}
+
+		type _oneWay = Expect<Equal<ValidateOneWayAPI<SearchAPI>, SearchAPI>>
+		type _biDir = Expect<Equal<ValidateBiDirectionalAPI<SearchAPI>, SearchAPI>>
+		type _http = Expect<Equal<ValidateHttpAPI<SearchAPI>, SearchAPI>>
+
+		const { expose } = await import("../src/entries/mod.ts")
+
+		const aListeners = new Set<(m: any) => void>()
+		const bListeners = new Set<(m: any) => void>()
+		const transportB = {
+			send: (msg: any) => queueMicrotask(() => aListeners.forEach((l) => l(msg))),
+			subscribe: (l: any) => {
+				bListeners.add(l)
+				return () => bListeners.delete(l)
+			}
+		}
+		void bListeners
+
+		const api: SearchAPI = {
+			search: (query = "", limit = 10) => [query, String(limit)]
+		}
+		const ctrl = expose(api, transportB)
+		ctrl.dispose()
+	})
+
+	test("preserves tuple and readonly tuple return types in RemoteValue<T> and Remote<T>", () => {
+		type _tuple = Expect<Equal<RemoteValue<[number, string]>, [number, string]>>
+		type _readonlyTuple = Expect<
+			Equal<RemoteValue<readonly [number, string]>, readonly [number, string]>
+		>
+		type _array = Expect<Equal<RemoteValue<string[]>, string[]>>
+		type _readonlyArray = Expect<Equal<RemoteValue<readonly string[]>, readonly string[]>>
+
+		type TupleAPI = {
+			pair(): [number, string]
+			readonlyPair(): readonly [number, string]
+			list(): string[]
+			readonlyList(): readonly string[]
+		}
+		type RemoteTupleAPI = Remote<TupleAPI>
+
+		type _retPair = Expect<Equal<ReturnType<RemoteTupleAPI["pair"]>, Promise<[number, string]>>>
+		type _retReadonlyPair = Expect<
+			Equal<ReturnType<RemoteTupleAPI["readonlyPair"]>, Promise<readonly [number, string]>>
+		>
+		type _retList = Expect<Equal<ReturnType<RemoteTupleAPI["list"]>, Promise<string[]>>>
+		type _retReadonlyList = Expect<
+			Equal<ReturnType<RemoteTupleAPI["readonlyList"]>, Promise<readonly string[]>>
+		>
+	})
+
+	test("rejects plain Promise<number> in setProperty() and infers ProxyMarked<T> from proxy()", async () => {
+		const { setProperty } = await import("../src/entries/mod.ts")
+		const { proxy } = await import("../src/entries/remote-refs.ts")
+
+		const checkRejectPlainPromise = (plainPromise: Promise<number>) => {
+			// @ts-expect-error plain Promise<number> is not a RemoteProperty<number>
+			void setProperty(plainPromise, 1)
+		}
+		void checkRejectPlainPromise
+
+		const serverAPI = {
+			getStore() {
+				return proxy({ count: 1 })
+			}
+		}
+		type RemoteServerAPI = Remote<typeof serverAPI>
+		type StoreType = Awaited<ReturnType<RemoteServerAPI["getStore"]>>
+		type _storeCount = Expect<Equal<StoreType["count"], RemoteProperty<number>>>
+
+		const checkSetPropertyOnInferredStore = async (api: RemoteServerAPI) => {
+			const store = await api.getStore()
+			await setProperty(store.count, 2)
+		}
+		void checkSetPropertyOnInferredStore
+	})
+
+	test("wrapRaw preserves generic methods, overloads, and direct property assignment", async () => {
+		const { dispose, expose, wrapRaw } = await import("../src/entries/mod.ts")
+
+		type RawClientAPI = {
+			count: number
+			echo<T>(v: T): Promise<T>
+			format(v: number): Promise<string>
+			format(v: string): Promise<string>
+		}
+
+		const aListeners = new Set<(m: any) => void>()
+		const bListeners = new Set<(m: any) => void>()
+		const transportA = {
+			send: (msg: any) => queueMicrotask(() => bListeners.forEach((l) => l(msg))),
+			subscribe: (l: any) => {
+				aListeners.add(l)
+				return () => aListeners.delete(l)
+			}
+		}
+		const transportB = {
+			send: (msg: any) => queueMicrotask(() => aListeners.forEach((l) => l(msg))),
+			subscribe: (l: any) => {
+				bListeners.add(l)
+				return () => bListeners.delete(l)
+			}
+		}
+
+		const target = {
+			count: 1,
+			echo: <T>(v: T) => v,
+			format: (v: number | string) => String(v)
+		}
+		const server = expose(target, transportB)
+		const api = wrapRaw<RawClientAPI>(transportA)
+
+		const num: number = await api.echo(123)
+		const str: string = await api.echo("abc")
+		expect(num).toBe(123)
+		expect(str).toBe("abc")
+		expect(await api.format(42)).toBe("42")
+		expect(await api.format("hi")).toBe("hi")
+
+		api.count = 10
+		await Promise.resolve()
+		await new Promise((r) => setTimeout(r, 10))
+		expect(target.count).toBe(10)
+
+		dispose(api)
+		server.dispose()
 	})
 })

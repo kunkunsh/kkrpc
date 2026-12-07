@@ -74,7 +74,7 @@ function createPair(): [MemoryTransport, MemoryTransport] {
 describe("remote references", () => {
 	test("proxy marks values and releaseProxy is a no-op for non-proxies", async () => {
 		const target = { value: 1 }
-		expect(proxy(target)).toBe(target)
+		expect<object>(proxy(target)).toBe(target)
 		expect(isRemoteProxy(target)).toBe(false)
 		await expect(releaseProxy({ not: "remote" })).resolves.toBeUndefined()
 	})
@@ -339,6 +339,32 @@ describe("remote references", () => {
 		await releaseProxy(remoteStore)
 		client.destroy()
 		server.destroy()
+	})
+
+	test("proxy() return type infers Remote<T> and RemoteProperty<T> without manual Remote<> annotation", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		const objectStore = {
+			count: 1,
+			inc(delta: number) {
+				this.count += delta
+				return this.count
+			}
+		}
+		const serverAPI = {
+			getStore: () => proxy(objectStore)
+		}
+		const server = expose(serverAPI, serverTransport)
+		const remote = wrap<typeof serverAPI>(clientTransport)
+
+		const store = await remote.getStore()
+		expect(await store.count).toBe(1)
+		expect(await store.inc(3)).toBe(4)
+		expect(await setProperty(store.count, 10)).toBeUndefined()
+		expect(objectStore.count).toBe(10)
+
+		await releaseProxy(store)
+		dispose(remote)
+		server.dispose()
 	})
 
 	test("rejects remote proxies decoded by a different channel", async () => {

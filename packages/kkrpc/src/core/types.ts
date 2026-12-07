@@ -3,6 +3,8 @@
  * @module
  */
 
+import type { PROXY_MARKER } from "./remote-ref.ts"
+
 /**
  * Standard built-in object and buffer types whose prototype methods should not be traversed as RPC callbacks.
  */
@@ -32,6 +34,11 @@ export type AnyFunction = (...args: any[]) => any
 export type AnyConstructor = new (...args: any[]) => any
 
 /**
+ * Type-level brand distinguishing a `RemoteProperty<T>` proxy from plain `Promise<T>` / `PromiseLike<T>`.
+ */
+export declare const REMOTE_PROPERTY_BRAND: unique symbol
+
+/**
  * A remote property proxy handle.
  *
  * - Awaiting the property directly (`await api.property`) sends an RPC `get` request to fetch its remote value.
@@ -40,7 +47,7 @@ export type AnyConstructor = new (...args: any[]) => any
  *   `.then()` lazily and does not expose `.catch()` or `.finally()`.
  */
 export type RemoteProperty<T> = PromiseLike<T> & {
-	readonly __kkrpc_remote_property__?: T
+	readonly [REMOTE_PROPERTY_BRAND]: T
 }
 
 type IsAny<T> = boolean extends (T extends never ? true : false) ? true : false
@@ -63,10 +70,10 @@ export type RemoteValue<T> =
 				? T
 				: T extends AnyFunction
 					? (...args: Parameters<T>) => PromisifyReturn<ReturnType<T>>
-					: T extends Array<infer E>
-						? Array<RemoteValue<E>>
-						: T extends ReadonlyArray<infer E>
-							? ReadonlyArray<RemoteValue<E>>
+					: T extends { readonly [PROXY_MARKER]: true }
+						? Remote<Omit<T, typeof PROXY_MARKER>>
+						: T extends readonly unknown[]
+							? { [K in keyof T]: RemoteValue<T[K]> }
 							: T extends object
 								? {
 										[K in keyof T]: RemoteValue<T[K]>
@@ -139,7 +146,7 @@ export type Remote<T> =
 						? (...args: FA) => PromisifyReturn<FR>
 						: T extends object
 							? {
-									readonly [K in keyof T]: RemoteMember<T[K]>
+									readonly [K in Exclude<keyof T, typeof PROXY_MARKER>]: RemoteMember<T[K]>
 								}
 							: RemoteProperty<T>
 
@@ -192,13 +199,9 @@ export type ValidateOneWayParam<T> = T extends Builtin
 /**
  * Recursively validate an argument tuple for one-way callbacks.
  */
-export type ValidateOneWayArgs<T extends unknown[]> = T extends [infer Head, ...infer Tail]
-	? [ValidateOneWayParam<Head>, ...ValidateOneWayArgs<Tail>]
-	: T extends []
-		? []
-		: T extends Array<infer E>
-			? Array<ValidateOneWayParam<E>>
-			: T
+export type ValidateOneWayArgs<T extends unknown[]> = {
+	[K in keyof T]: ValidateOneWayParam<T[K]>
+}
 
 type ValidateOneWayMember<V> = 0 extends 1 & V
 	? V
@@ -242,13 +245,9 @@ export type ValidateBiDirectionalParam<T> = T extends Builtin
 /**
  * Recursively validate an argument tuple for bidirectional callbacks.
  */
-export type ValidateBiDirectionalArgs<T extends unknown[]> = T extends [infer Head, ...infer Tail]
-	? [ValidateBiDirectionalParam<Head>, ...ValidateBiDirectionalArgs<Tail>]
-	: T extends []
-		? []
-		: T extends Array<infer E>
-			? Array<ValidateBiDirectionalParam<E>>
-			: T
+export type ValidateBiDirectionalArgs<T extends unknown[]> = {
+	[K in keyof T]: ValidateBiDirectionalParam<T[K]>
+}
 
 type ValidateBiDirectionalMember<V> = 0 extends 1 & V
 	? V
@@ -290,13 +289,9 @@ export type ValidateHttpParam<T> = T extends Builtin
 /**
  * Recursively validate an argument tuple for unary HTTP transport.
  */
-export type ValidateHttpArgs<T extends unknown[]> = T extends [infer Head, ...infer Tail]
-	? [ValidateHttpParam<Head>, ...ValidateHttpArgs<Tail>]
-	: T extends []
-		? []
-		: T extends Array<infer E>
-			? Array<ValidateHttpParam<E>>
-			: T
+export type ValidateHttpArgs<T extends unknown[]> = {
+	[K in keyof T]: ValidateHttpParam<T[K]>
+}
 
 type ValidateHttpMember<V> = 0 extends 1 & V
 	? V
