@@ -49,6 +49,13 @@ console.log(await toast.hide()) // hide() calls back to the original endpoint
 
 This keeps object-shaped return values and callbacks convenient without turning every data object into a live remote proxy.
 
+### Lifecycle & Retention
+
+- With the default `autoProxy: true`, one-shot callbacks remain retained on the owning channel until the receiver calls `releaseProxy(fn)` (for example, in a `finally` block) or the owning channel is destroyed (`destroy()` / `dispose()`).
+- Passing the same function reference multiple times reuses one wire ID, so releasing one handle invalidates duplicate handles for that reference.
+- After a transport disconnect, call `destroy()` / `dispose()` on retained channels to release local references.
+- Set `autoProxy: false` if you prefer strict explicit `proxy()` opt-in.
+
 ### Controlling Automatic Proxying
 
 You can disable automatic function proxying by setting `autoProxy: false` on `wrap()`, `expose()`, or `RPCChannel`:

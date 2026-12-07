@@ -652,8 +652,9 @@ export class RemoteReferenceRPCChannel<
 			release: async () => {
 				await this.request("ref", [ref.id, "release"])
 			},
-			markReleased() {
+			markReleased: () => {
 				released = true
+				this.remoteProxyRecords.delete(record)
 			}
 		}
 		this.remoteProxyRecords.add(record)
@@ -664,6 +665,7 @@ export class RemoteReferenceRPCChannel<
 	/** Create a path-building object proxy for remote property get/set/method calls. */
 	private createRemoteObject(ref: RemoteRefEnvelope): object {
 		const releaseState = { released: false }
+		const objectRecords = new Set<RemoteProxyRecord>()
 		const request = (
 			action: "get" | "set" | "call",
 			path: string[],
@@ -707,10 +709,15 @@ export class RemoteReferenceRPCChannel<
 				release: async () => {
 					await this.request("ref", [ref.id, "release"])
 				},
-				markReleased() {
+				markReleased: () => {
 					releaseState.released = true
+					for (const childRecord of objectRecords) {
+						this.remoteProxyRecords.delete(childRecord)
+					}
+					objectRecords.clear()
 				}
 			}
+			objectRecords.add(record)
 			this.remoteProxyRecords.add(record)
 			registerRemoteProxy(remoteObject, record)
 			return remoteObject
