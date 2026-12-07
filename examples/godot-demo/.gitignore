@@ -1,0 +1,5 @@
+node_modules/
+godot/main.js
+godot/.godot/
+godot/*.uid
+.godot-demo-scores.json

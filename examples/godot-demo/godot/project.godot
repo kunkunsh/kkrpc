@@ -1,0 +1,15 @@
+[application]
+
+config/name="Neon Dodger × kkrpc"
+run/main_scene="res://main.tscn"
+
+[display]
+
+window/size/viewport_width=1200
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
