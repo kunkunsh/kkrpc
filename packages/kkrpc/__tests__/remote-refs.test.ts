@@ -10,12 +10,15 @@ import { describe, expect, test } from "bun:test"
 import { registerRemoteProxy } from "../src/core/remote-ref.ts"
 import { RPCChannel as CoreRPCChannel } from "../src/entries/mod.ts"
 import {
+	dispose,
+	expose,
 	isRemoteProxy,
 	isRemoteRefEnvelope,
 	proxy,
 	releaseProxy,
 	RPCChannel,
 	RPCRemoteReferenceReleasedError,
+	wrap,
 	type RPCMessage,
 	type Transport,
 	type TransportCapabilities
@@ -28,6 +31,7 @@ class MemoryTransport implements Transport<RPCMessage> {
 	postError?: Error
 	messages: RPCMessage[] = []
 	private listeners = new Set<(message: RPCMessage) => void>()
+	private closeListeners = new Set<(reason?: Error) => void>()
 
 	send(message: RPCMessage): void {
 		if (this.postError) throw this.postError
@@ -40,6 +44,16 @@ class MemoryTransport implements Transport<RPCMessage> {
 	subscribe(listener: (message: RPCMessage) => void): () => void {
 		this.listeners.add(listener)
 		return () => this.listeners.delete(listener)
+	}
+
+	onClose(listener: (reason?: Error) => void): () => void {
+		this.closeListeners.add(listener)
+		return () => this.closeListeners.delete(listener)
+	}
+
+	emitClose(reason?: Error): void {
+		this.closed = true
+		for (const listener of [...this.closeListeners]) listener(reason)
 	}
 
 	close(): void {
@@ -136,11 +150,38 @@ describe("remote references", () => {
 		server.destroy()
 	})
 
-	test("rejects unmarked nested functions instead of passing same-process references", async () => {
+	test("automatically proxies unmarked functions by default", async () => {
 		const [clientTransport, serverTransport] = createPair()
 		let called = false
 		const client = new RPCChannel<object, { receive(input: { cb(): string }): Promise<string> }>(
 			clientTransport
+		)
+		const server = new RPCChannel<{ receive(input: { cb(): string }): string }, object>(
+			serverTransport,
+			{
+				expose: {
+					receive: (input) => {
+						called = true
+						return input.cb()
+					}
+				}
+			}
+		)
+
+		const result = await client.getAPI().receive({ cb: () => "auto-proxied" })
+		expect(result).toBe("auto-proxied")
+		expect(called).toBe(true)
+
+		client.destroy()
+		server.destroy()
+	})
+
+	test("rejects unmarked nested functions when autoProxy is false", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		let called = false
+		const client = new RPCChannel<object, { receive(input: { cb(): string }): Promise<string> }>(
+			clientTransport,
+			{ autoProxy: false }
 		)
 		const server = new RPCChannel<{ receive(input: { cb(): string }): string }, object>(
 			serverTransport,
@@ -367,5 +408,218 @@ describe("remote references", () => {
 		expect(result.message).toContain("proxy()")
 
 		client.destroy()
+	})
+
+	test("automatically proxies returned unmarked functions by default", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		const server = new RPCChannel<
+			{ createToast(msg: string): { message: string; hide(): string } },
+			object
+		>(serverTransport, {
+			expose: {
+				createToast: (msg) => ({
+					message: msg,
+					hide: () => `hidden:${msg}`
+				})
+			}
+		})
+		const client = new RPCChannel<
+			object,
+			{ createToast(msg: string): Promise<{ message: string; hide(): Promise<string> }> }
+		>(clientTransport)
+
+		const toast = await client.getAPI().createToast("hello")
+		expect(toast.message).toBe("hello")
+		expect(await toast.hide()).toBe("hidden:hello")
+
+		client.destroy()
+		server.destroy()
+	})
+
+	test("wrap and expose respect autoProxy option", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		const serverController = expose(
+			{
+				createToast: (msg: string) => ({
+					message: msg,
+					hide: () => `hidden:${msg}`
+				})
+			},
+			serverTransport,
+			{ autoProxy: false }
+		)
+		const client = wrap<{
+			createToast(msg: string): Promise<{ message: string; hide(): Promise<string> }>
+		}>(clientTransport)
+
+		await expect(client.createToast("hello")).rejects.toThrow("proxy()")
+
+		serverController.dispose()
+		dispose(client)
+	})
+
+	test("releasing many one-shot auto-proxied callbacks shrinks owner and receiver records to zero", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		const client = new RPCChannel<object, { invoke(cb: () => number): Promise<number> }>(
+			clientTransport
+		)
+		const server = new RPCChannel<{ invoke(cb: () => Promise<number>): Promise<number> }, object>(
+			serverTransport,
+			{
+				expose: {
+					invoke: async (cb) => {
+						try {
+							return await cb()
+						} finally {
+							await releaseProxy(cb)
+						}
+					}
+				}
+			}
+		)
+
+		for (let i = 0; i < 50; i++) {
+			expect(await client.getAPI().invoke(() => i * 2)).toBe(i * 2)
+		}
+
+		const clientInternals = client as unknown as {
+			localRefs: Map<string, unknown>
+			remoteProxyRecords: Set<unknown>
+		}
+		const serverInternals = server as unknown as {
+			localRefs: Map<string, unknown>
+			remoteProxyRecords: Set<unknown>
+		}
+		expect(clientInternals.localRefs.size).toBe(0)
+		expect(serverInternals.remoteProxyRecords.size).toBe(0)
+
+		client.destroy()
+		server.destroy()
+	})
+
+	test("repeated function identity reuses wire ID, releasing invalidates duplicates, and re-sending creates a new ID", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		let received: { a(): Promise<string>; b(): Promise<string> } | undefined
+		const client = new RPCChannel<
+			object,
+			{ register(pair: { a(): string; b(): string }): Promise<string> }
+		>(clientTransport)
+		const server = new RPCChannel<
+			{ register(pair: { a(): Promise<string>; b(): Promise<string> }): string },
+			object
+		>(serverTransport, {
+			expose: {
+				register: (pair) => {
+					received = pair
+					return "ok"
+				}
+			}
+		})
+
+		const fn = () => "ping"
+		const payload = { a: fn, b: fn }
+		expect(await client.getAPI().register(payload)).toBe("ok")
+
+		const firstRequest = clientTransport.messages[0] as Extract<RPCMessage, { t: "q" }>
+		const firstEncoded = firstRequest.a?.[0] as { a?: unknown; b?: unknown }
+		expect(isRemoteRefEnvelope(firstEncoded.a)).toBe(true)
+		expect(isRemoteRefEnvelope(firstEncoded.b)).toBe(true)
+		const firstId = (firstEncoded.a as { id: string }).id
+		expect((firstEncoded.b as { id: string }).id).toBe(firstId)
+
+		expect(await received?.a()).toBe("ping")
+		await releaseProxy(received?.a)
+		await expect(received?.a()).rejects.toThrow(RPCRemoteReferenceReleasedError)
+		await expect(received?.b()).rejects.toMatchObject({
+			name: "RPCRemoteReferenceReleasedError",
+			message: `RPC remote reference ${firstId} has been released`
+		})
+
+		const messageCountBeforeResend = clientTransport.messages.length
+		expect(await client.getAPI().register(payload)).toBe("ok")
+		const secondRequest = clientTransport.messages[messageCountBeforeResend] as Extract<
+			RPCMessage,
+			{ t: "q" }
+		>
+		const secondEncoded = secondRequest.a?.[0] as { a?: unknown; b?: unknown }
+		expect(isRemoteRefEnvelope(secondEncoded.a)).toBe(true)
+		const secondId = (secondEncoded.a as { id: string }).id
+		expect(secondId).not.toBe(firstId)
+		expect((secondEncoded.b as { id: string }).id).toBe(secondId)
+		expect(await received?.a()).toBe("ping")
+		expect(await received?.b()).toBe("ping")
+
+		client.destroy()
+		server.destroy()
+	})
+
+	test("rolls back auto-proxied local refs on cyclic encode failure and sync transport.send failure", async () => {
+		const [clientTransport] = createPair()
+		const client = new RPCChannel<object, { send(value: unknown): Promise<void> }>(clientTransport)
+		const clientInternals = client as unknown as { localRefs: Map<string, unknown> }
+
+		const cyclic: { cb: () => string; self?: unknown } = { cb: () => "never-sent" }
+		cyclic.self = cyclic
+		await expect(client.getAPI().send(cyclic)).rejects.toThrow("cyclic")
+		expect(clientTransport.messages).toHaveLength(0)
+		expect(clientInternals.localRefs.size).toBe(0)
+
+		clientTransport.postError = new Error("sync send failed")
+		await expect(client.getAPI().send({ cb: () => "never-sent" })).rejects.toThrow(
+			"sync send failed"
+		)
+		expect(clientInternals.localRefs.size).toBe(0)
+
+		client.destroy()
+	})
+
+	test("destroy clears all retained localRefs and remoteProxyRecords after peer disconnect", async () => {
+		const [clientTransport, serverTransport] = createPair()
+		let serverCaptured: (() => Promise<string>) | undefined
+		const client = new RPCChannel<
+			object,
+			{ exchange(cb: () => string): Promise<{ ping(): Promise<string> }> }
+		>(clientTransport)
+		const server = new RPCChannel<
+			{ exchange(cb: () => Promise<string>): { ping(): string } },
+			object
+		>(serverTransport, {
+			expose: {
+				exchange: (cb) => {
+					serverCaptured = cb
+					return { ping: () => "from-server" }
+				}
+			}
+		})
+
+		const remoteHandle = await client.getAPI().exchange(() => "from-client")
+		expect(await remoteHandle.ping()).toBe("from-server")
+		expect(await serverCaptured?.()).toBe("from-client")
+
+		const clientInternals = client as unknown as {
+			localRefs: Map<string, unknown>
+			remoteProxyRecords: Set<unknown>
+		}
+		const serverInternals = server as unknown as {
+			localRefs: Map<string, unknown>
+			remoteProxyRecords: Set<unknown>
+		}
+		expect(clientInternals.localRefs.size).toBe(1)
+		expect(clientInternals.remoteProxyRecords.size).toBe(1)
+		expect(serverInternals.localRefs.size).toBe(1)
+		expect(serverInternals.remoteProxyRecords.size).toBe(1)
+
+		clientTransport.emitClose(new Error("peer disconnected"))
+		serverTransport.emitClose(new Error("peer disconnected"))
+
+		await expect(remoteHandle.ping()).rejects.toThrow("peer disconnected")
+
+		client.destroy()
+		server.destroy()
+
+		expect(clientInternals.localRefs.size).toBe(0)
+		expect(clientInternals.remoteProxyRecords.size).toBe(0)
+		expect(serverInternals.localRefs.size).toBe(0)
+		expect(serverInternals.remoteProxyRecords.size).toBe(0)
 	})
 })
