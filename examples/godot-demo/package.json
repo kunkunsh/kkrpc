@@ -1,0 +1,19 @@
+{
+	"name": "godot-demo",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build:godot": "bun run scripts/build-godot.ts",
+		"check-types": "tsc --noEmit",
+		"test": "bun test",
+		"dev": "bun run scripts/play.ts",
+		"play": "bun run scripts/play.ts"
+	},
+	"dependencies": {
+		"kkrpc": "workspace:*"
+	},
+	"devDependencies": {
+		"@types/bun": "latest",
+		"typescript": "^5.8.3"
+	}
+}
