@@ -130,7 +130,7 @@ function isArgEnvelope(value: unknown): value is ArgEnvelope {
 export class RemoteReferenceRPCChannel<
 	LocalAPI extends object = object,
 	RemoteAPI extends object = object
-> extends RPCChannel<LocalAPI, RemoteAPI> {
+> extends RPCChannel<LocalAPI, RemoteAPI, "remote-refs"> {
 	private localRefIds = new WeakMap<object, string>()
 	private localReceiverRefIds = new WeakMap<object, WeakMap<object, string>>()
 	private localRefs = new Map<string, LocalRefRecord>()

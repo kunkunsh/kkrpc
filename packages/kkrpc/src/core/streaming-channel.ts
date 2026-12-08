@@ -134,7 +134,7 @@ function isRPCStreamResponseMessage(value: RPCMessage): value is RPCStreamRespon
 export class StreamingRPCChannel<
 	LocalAPI extends object = object,
 	RemoteAPI extends object = object
-> extends RPCChannel<LocalAPI, RemoteAPI> {
+> extends RPCChannel<LocalAPI, RemoteAPI, "streaming"> {
 	private localStreams = new Map<string, LocalStreamState>()
 	private pendingStreams = new Map<string, PendingRequest>()
 	private remoteStreams = new Map<string, RemoteStreamState>()

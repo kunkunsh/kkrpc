@@ -35,7 +35,7 @@
  */
 
 import type { RPCPlugin, RPCRequestContext, RPCResponseContext } from "../core/plugins.ts"
-import type { Remote } from "../core/types.ts"
+import type { Builtin, Remote } from "../core/types.ts"
 
 /**
  * Minimal Standard Schema v1 interface accepted by kkrpc validation helpers.
@@ -396,21 +396,27 @@ export function extractValidators<T extends Record<string, unknown>>(
 	return validators
 }
 
-/**
- * Infer the callable remote API type from a schema-first API definition.
- *
- * `DefinedMethod` entries become methods returning promises of the output schema
- * type, while nested objects are inferred recursively.
- */
-export type InferAPI<T> = Remote<{
+type InferRawAPI<T> = {
 	[K in keyof T]: T[K] extends DefinedMethod<infer I, infer O>
 		? (
 				...args: StandardSchemaV1.InferOutput<I> extends readonly unknown[]
 					? StandardSchemaV1.InferOutput<I>
 					: [StandardSchemaV1.InferOutput<I>]
 			) => Promise<StandardSchemaV1.InferOutput<O>>
-		: T[K]
-}>
+		: T[K] extends Builtin | ((...args: any[]) => any) | readonly unknown[]
+			? T[K]
+			: T[K] extends object
+				? InferRawAPI<T[K]>
+				: T[K]
+}
+
+/**
+ * Infer the callable remote API type from a schema-first API definition.
+ *
+ * `DefinedMethod` entries become methods returning promises of the output schema
+ * type, while nested objects are inferred recursively.
+ */
+export type InferAPI<T> = Remote<InferRawAPI<T>, "core">
 
 function filterCallbacks(args: unknown[]): unknown[] {
 	return args.filter((arg) => typeof arg !== "function")

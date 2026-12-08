@@ -8,6 +8,7 @@ import type {
 	BiDirectionalCallbackError,
 	HttpCallbackError,
 	OneWayCallbackError,
+	PromisifyReturn,
 	Remote,
 	RemoteProperty,
 	RemoteValue,
@@ -38,14 +39,24 @@ describe("Remote<T> automatic promisification", () => {
 		type _testAsyncVoid = Expect<Equal<ReturnType<RemoteAPI["asyncVoid"]>, Promise<void>>>
 	})
 
-	test("preserves AsyncIterable for streaming methods", () => {
+	test("preserves AsyncIterable for streaming methods in streaming mode", () => {
 		type LocalAPI = {
 			numbers(count: number): AsyncIterable<number>
+			asyncNumbers(count: number): Promise<AsyncIterable<number>>
 		}
 
-		type RemoteAPI = Remote<LocalAPI>
+		type StreamingRemoteAPI = Remote<LocalAPI, "streaming">
+		type CoreRemoteAPI = Remote<LocalAPI, "core">
 
-		type _testStream = Expect<Equal<ReturnType<RemoteAPI["numbers"]>, AsyncIterable<number>>>
+		type _testStream = Expect<
+			Equal<ReturnType<StreamingRemoteAPI["numbers"]>, AsyncIterable<number>>
+		>
+		type _testAsyncStream = Expect<
+			Equal<ReturnType<StreamingRemoteAPI["asyncNumbers"]>, Promise<AsyncIterable<number>>>
+		>
+		type _testCoreStream = Expect<
+			Equal<ReturnType<CoreRemoteAPI["numbers"]>, Promise<AsyncIterable<number>>>
+		>
 	})
 
 	test("preserves nested object hierarchy while promisifying leaf methods and properties", () => {
@@ -113,17 +124,30 @@ describe("Remote<T> automatic promisification", () => {
 })
 
 describe("One-way expose API callback constraints", () => {
-	test("accepts callbacks returning void or undefined", () => {
+	test("accepts top-level callbacks returning void or undefined and rejects nested callbacks", () => {
 		type ValidAPI = {
 			run(cb: (n: number) => void): void
-			process(opts: { onProgress: (percent: number) => void }): void
+			runOptional(cb?: (n: number) => void): void
 		}
 
 		type Validated = ValidateOneWayAPI<ValidAPI>
 		type _testValid = Expect<Equal<Validated, ValidAPI>>
+
+		type NestedAPI = {
+			process(opts: { onProgress: (percent: number) => void }): void
+		}
+		type ValidatedNestedOneWay = ValidateOneWayAPI<NestedAPI>
+		type _testNestedRejected = Expect<
+			Equal<
+				Parameters<ValidatedNestedOneWay["process"]>[0]["onProgress"],
+				OneWayCallbackError<"Nested callbacks require kkrpc/remote-refs">
+			>
+		>
+		type ValidatedNestedBiDir = ValidateBiDirectionalAPI<NestedAPI>
+		type _testNestedBiDirAccepted = Expect<Equal<ValidatedNestedBiDir, NestedAPI>>
 	})
 
-	test("rejects callbacks returning non-void types", () => {
+	test("rejects callbacks returning non-void types and nested callbacks", () => {
 		type InvalidAPI = {
 			run(cb: (n: number) => string): void
 			process(opts: { onProgress: (percent: number) => Promise<string> }): void
@@ -134,8 +158,10 @@ describe("One-way expose API callback constraints", () => {
 		type Callback1Return = ReturnType<Parameters<Validated["run"]>[0]>
 		type _testInvalid1 = Expect<Equal<Callback1Return, OneWayCallbackError>>
 
-		type Callback2Return = ReturnType<Parameters<Validated["process"]>[0]["onProgress"]>
-		type _testInvalid2 = Expect<Equal<Callback2Return, OneWayCallbackError>>
+		type Callback2Param = Parameters<Validated["process"]>[0]["onProgress"]
+		type _testInvalid2 = Expect<
+			Equal<Callback2Param, OneWayCallbackError<"Nested callbacks require kkrpc/remote-refs">>
+		>
 	})
 })
 
@@ -296,7 +322,8 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 			nestedHigherOrder(): () => () => string
 		}
 
-		type RemoteAPI = Remote<LocalAPI>
+		type RemoteAPI = Remote<LocalAPI, "remote-refs">
+		type _coreFn = Expect<Equal<RemoteValue<() => number, "core">, never>>
 
 		// 1. Returned object's data property stays plain data (not Promise),
 		// while its method is automatically promisified:
@@ -443,7 +470,7 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 				return proxy({ count: 1 })
 			}
 		}
-		type RemoteServerAPI = Remote<typeof serverAPI>
+		type RemoteServerAPI = Remote<typeof serverAPI, "remote-refs">
 		type StoreType = Awaited<ReturnType<RemoteServerAPI["getStore"]>>
 		type _storeCount = Expect<Equal<StoreType["count"], RemoteProperty<number>>>
 
@@ -503,5 +530,114 @@ describe("Runtime integration with Remote<T> and expose constraints", () => {
 
 		dispose(api)
 		server.dispose()
+	})
+
+	test("preserves tuple parameters, AsyncIterable params, and Web built-ins across validators", () => {
+		type TupleAndWebAPI = {
+			acceptTuple(pair: [string, number], roPair: readonly [string, number]): void
+			uploadStream(chunks: AsyncIterable<string>): Promise<number>
+			webBuiltins(
+				url: URL,
+				params: URLSearchParams,
+				blob: Blob,
+				stream: ReadableStream<Uint8Array>,
+				headers: Headers,
+				form: FormData,
+				signal: AbortSignal
+			): void
+			Widget: new (pair: [string, number]) => { ok: boolean }
+		}
+
+		type _oneWay = Expect<Equal<ValidateOneWayAPI<TupleAndWebAPI>, TupleAndWebAPI>>
+		type _biDir = Expect<Equal<ValidateBiDirectionalAPI<TupleAndWebAPI>, TupleAndWebAPI>>
+		type _http = Expect<Equal<ValidateHttpAPI<TupleAndWebAPI>, TupleAndWebAPI>>
+
+		type InvalidConstructorAPI = {
+			BadWidget: new (cb: () => string) => { ok: boolean }
+		}
+		type ValidatedCtor = ValidateOneWayAPI<InvalidConstructorAPI>
+		type CtorParamReturn = ReturnType<ConstructorParameters<ValidatedCtor["BadWidget"]>[0]>
+		type _ctorErr = Expect<Equal<CtorParamReturn, OneWayCallbackError>>
+	})
+
+	test("PromisifyReturn is non-distributive over unions, handles any/never, and supports streaming", () => {
+		type User = { id: string }
+
+		type _bool = Expect<Equal<PromisifyReturn<boolean>, Promise<boolean>>>
+		type _union = Expect<Equal<PromisifyReturn<User | null>, Promise<User | null>>>
+		type _any = Expect<Equal<PromisifyReturn<any>, Promise<any>>>
+		type _never = Expect<Equal<PromisifyReturn<never>, Promise<never>>>
+		type _streamingDirect = Expect<
+			Equal<PromisifyReturn<AsyncIterable<number>, "streaming">, AsyncIterable<number>>
+		>
+		type _streamingAsync = Expect<
+			Equal<
+				PromisifyReturn<Promise<AsyncIterable<number>>, "streaming">,
+				Promise<AsyncIterable<number>>
+			>
+		>
+	})
+
+	test("maps array and tuple properties to RemoteProperty and preserves optional nested objects", async () => {
+		const { setProperty } = await import("../src/entries/mod.ts")
+
+		type APIWithPropsAndOptionalNested = {
+			tags: string[]
+			pair: [number, string]
+			nested?: {
+				add(a: number, b: number): number
+			}
+		}
+
+		type RemoteAPI = Remote<APIWithPropsAndOptionalNested>
+
+		type _tags = Expect<Equal<RemoteAPI["tags"], RemoteProperty<string[]>>>
+		type _pair = Expect<Equal<RemoteAPI["pair"], RemoteProperty<[number, string]>>>
+		type _nested = Expect<
+			Equal<
+				RemoteAPI["nested"],
+				{ readonly add: (a: number, b: number) => Promise<number> } | undefined
+			>
+		>
+
+		const checkSetProp = async (api: RemoteAPI) => {
+			await setProperty(api.tags, ["a", "b"])
+			await setProperty(api.pair, [1, "one"])
+		}
+		void checkSetProp
+	})
+
+	test("unwraps proxy(new Map()) via RemoteValue in remote-refs mode instead of keeping local Map", async () => {
+		const { proxy } = await import("../src/entries/remote-refs.ts")
+
+		const getMap = () => proxy(new Map<string, number>())
+		type ProxyMap = ReturnType<typeof getMap>
+		type RemoteMap = RemoteValue<ProxyMap, "remote-refs">
+
+		type _getReturn = Expect<Equal<ReturnType<RemoteMap["get"]>, Promise<number | undefined>>>
+		type _sizeProp = Expect<Equal<RemoteMap["size"], RemoteProperty<number>>>
+	})
+
+	test("channel.getRawAPI() returns un-transformed RemoteAPI", async () => {
+		const { RPCChannel } = await import("../src/entries/mod.ts")
+
+		type RawAPI = {
+			count: number
+			echo<T>(value: T): Promise<T>
+		}
+
+		const aListeners = new Set<(m: any) => void>()
+		const transportA = {
+			send: (msg: any) => void msg,
+			subscribe: (l: any) => {
+				aListeners.add(l)
+				return () => aListeners.delete(l)
+			}
+		}
+
+		const channel = new RPCChannel<object, RawAPI>(transportA)
+		const raw = channel.getRawAPI()
+		type _rawType = Expect<Equal<typeof raw, RawAPI>>
+		channel.destroy()
 	})
 })

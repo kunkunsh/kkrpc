@@ -35,7 +35,7 @@ import type {
 } from "./protocol.ts"
 import { takeTransferDescriptor } from "./transfer.ts"
 import type { Transport } from "./transport.ts"
-import type { Remote, RemoteProperty } from "./types.ts"
+import type { Remote, RemoteMode, RemoteProperty } from "./types.ts"
 import { generateId } from "./utils.ts"
 
 /** Options used to configure an `RPCChannel`. */
@@ -382,7 +382,11 @@ export function getParent(root: unknown, path: string[]): { parent: object; key:
 /**
  * Owns one RPC transport, exposes an optional local API, and creates a typed remote proxy.
  */
-export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends object = object> {
+export class RPCChannel<
+	LocalAPI extends object = object,
+	RemoteAPI extends object = object,
+	Mode extends RemoteMode = "core"
+> {
 	// Owner side: callback id -> the local function invoked when a `cb` message arrives.
 	private callbacks = new Map<string, (...args: unknown[]) => unknown>()
 	// Owner side: dedup so the same function passed repeatedly reuses one id.
@@ -469,8 +473,13 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	}
 
 	/** Return a typed proxy that sends operations to the remote API. */
-	getAPI(): Remote<RemoteAPI> {
-		return this.createProxy([]) as Remote<RemoteAPI>
+	getAPI(): Remote<RemoteAPI, Mode> {
+		return this.createProxy([]) as Remote<RemoteAPI, Mode>
+	}
+
+	/** Return an un-transformed proxy typed directly as `RemoteAPI`. */
+	getRawAPI(): RemoteAPI {
+		return this.createProxy([]) as RemoteAPI
 	}
 
 	/** Close the transport subscription, reject pending calls, and release callback records. */

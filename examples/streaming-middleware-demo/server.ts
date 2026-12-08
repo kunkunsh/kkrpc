@@ -10,7 +10,7 @@
  * Run with: bun run server.ts
  * Then in another terminal: bun run client.ts
  */
-import { RPCChannel } from "kkrpc"
+import { RPCChannel } from "kkrpc/streaming"
 import { middlewarePlugin, type MiddlewareHandler } from "kkrpc/middleware"
 import { webSocketTransport } from "kkrpc/ws"
 import { WebSocketServer, type WebSocket } from "ws"

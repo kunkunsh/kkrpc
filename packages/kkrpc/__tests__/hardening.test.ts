@@ -74,8 +74,10 @@ describe("onUncaughtError", () => {
 		for (const ChannelCtor of [RPCChannel, RemoteReferenceRPCChannel] as const) {
 			const [clientT, serverT] = createPair()
 			const target = { count: 1, frozen: Object.freeze({ count: 1 }) }
-			const client = new ChannelCtor<object, typeof target>(clientT)
-			const server = new ChannelCtor<typeof target, object>(serverT, { expose: target })
+			const client = new (ChannelCtor as typeof RPCChannel)<object, typeof target>(clientT)
+			const server = new (ChannelCtor as typeof RPCChannel)<typeof target, object>(serverT, {
+				expose: target
+			})
 			const remote = client.getAPI()
 
 			expect(await setProperty(remote.count, 42)).toBeUndefined()

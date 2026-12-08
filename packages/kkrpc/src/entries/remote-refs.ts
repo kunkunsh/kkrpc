@@ -21,9 +21,15 @@ import {
 	type RemoteReferenceRPCChannelOptions
 } from "../core/remote-ref-channel.ts"
 import type { Transport } from "../core/transport.ts"
-import type { Remote, ValidateBiDirectionalAPI } from "../core/types.ts"
+import type {
+	PromisifyReturn as CorePromisifyReturn,
+	Remote as CoreRemote,
+	RemoteValue as CoreRemoteValue,
+	RemoteMode,
+	ValidateBiDirectionalAPI
+} from "../core/types.ts"
 
-export { REMOTE_SET, setProperty } from "../core/channel.ts"
+export { setProperty } from "../core/channel.ts"
 export { RemoteReferenceRPCChannel, RemoteReferenceRPCChannel as RPCChannel }
 export type {
 	RemoteReferenceRPCChannelOptions,
@@ -33,14 +39,20 @@ export type {
 	AnyConstructor,
 	AnyFunction,
 	BiDirectionalCallbackError,
-	PromisifyReturn,
-	Remote,
+	REMOTE_PROPERTY_BRAND,
+	RemoteMode,
 	RemoteProperty,
-	RemoteValue,
 	ValidateBiDirectionalAPI,
 	ValidateBiDirectionalArgs,
 	ValidateBiDirectionalParam
 } from "../core/types.ts"
+
+export type Remote<T, Mode extends RemoteMode = "remote-refs"> = CoreRemote<T, Mode>
+export type RemoteValue<T, Mode extends RemoteMode = "remote-refs"> = CoreRemoteValue<T, Mode>
+export type PromisifyReturn<R, Mode extends RemoteMode = "remote-refs"> = CorePromisifyReturn<
+	R,
+	Mode
+>
 export {
 	RPCEncodeError,
 	RPCRemoteReferenceReleasedError,
@@ -74,7 +86,7 @@ const channels = new WeakMap<object, { destroy(): void }>()
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
 	options: Omit<RemoteReferenceRPCChannelOptions<object>, "expose"> = {}
-): Remote<RemoteAPI> {
+): Remote<RemoteAPI, "remote-refs"> {
 	const channel = new RemoteReferenceRPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
 	channels.set(api, channel)
@@ -86,9 +98,9 @@ export function wrapRaw<RemoteAPI extends object = object>(
 	options: Omit<RemoteReferenceRPCChannelOptions<object>, "expose"> = {}
 ): RemoteAPI {
 	const channel = new RemoteReferenceRPCChannel<object, RemoteAPI>(transport, options)
-	const api = channel.getAPI()
+	const api = channel.getRawAPI()
 	channels.set(api, channel)
-	return api as unknown as RemoteAPI
+	return api
 }
 
 export function expose<

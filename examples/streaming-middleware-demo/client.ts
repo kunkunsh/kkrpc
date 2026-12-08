@@ -4,7 +4,7 @@
  * Run the server first: bun run server.ts
  * Then run this:        bun run client.ts
  */
-import { wrap } from "kkrpc"
+import { wrap } from "kkrpc/streaming"
 import { webSocketClientTransport } from "kkrpc/ws"
 import type { MiddlewareDemoAPI } from "./api.ts"
 

@@ -22,7 +22,9 @@ export type {
 	HttpCallbackError,
 	OneWayCallbackError,
 	PromisifyReturn,
+	REMOTE_PROPERTY_BRAND,
 	Remote,
+	RemoteMode,
 	RemoteProperty,
 	RemoteValue,
 	ValidateBiDirectionalAPI,
@@ -36,7 +38,6 @@ export type {
 	ValidateOneWayParam
 } from "./types.ts"
 export {
-	REMOTE_SET,
 	RPCCallbackReleasedError,
 	releaseCallback,
 	RPCTransportClosedError,
@@ -104,7 +105,7 @@ const channels = new WeakMap<object, { destroy(): void }>()
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
 	options: Omit<RPCChannelOptions<object>, "expose"> = {}
-): Remote<RemoteAPI> {
+): Remote<RemoteAPI, "core"> {
 	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
 	channels.set(api, channel)
@@ -124,9 +125,9 @@ export function wrapRaw<RemoteAPI extends object = object>(
 	options: Omit<RPCChannelOptions<object>, "expose"> = {}
 ): RemoteAPI {
 	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
-	const api = channel.getAPI()
+	const api = channel.getRawAPI()
 	channels.set(api, channel)
-	return api as unknown as RemoteAPI
+	return api
 }
 
 /**

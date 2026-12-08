@@ -6,6 +6,11 @@
 import type { PROXY_MARKER } from "./remote-ref.ts"
 
 /**
+ * Supported RPC channel capability modes for type transformation.
+ */
+export type RemoteMode = "core" | "streaming" | "remote-refs"
+
+/**
  * Standard built-in object and buffer types whose prototype methods should not be traversed as RPC callbacks.
  */
 export type Builtin =
@@ -22,6 +27,15 @@ export type Builtin =
 	| Promise<any>
 	| Generator<any, any, any>
 	| AsyncGenerator<any, any, any>
+	| AsyncIterable<any>
+	| AsyncIterator<any>
+	| URL
+	| URLSearchParams
+	| Blob
+	| ReadableStream<any>
+	| Headers
+	| FormData
+	| AbortSignal
 
 /**
  * Any generic function signature.
@@ -52,103 +66,141 @@ export type RemoteProperty<T> = PromiseLike<T> & {
 
 type IsAny<T> = boolean extends (T extends never ? true : false) ? true : false
 
+type RemoteObject<T, Mode extends RemoteMode = "core"> = {
+	readonly [K in Exclude<keyof T, typeof PROXY_MARKER>]: RemoteMember<T[K], Mode>
+}
+
 /**
  * Recursively transforms a value crossing the RPC boundary (such as method return values or closure values).
  *
  * - Plain primitives (string, number, boolean, etc.) and built-in objects (Date, ArrayBuffer) cross by value and are preserved as-is.
+ * - Explicit `proxy(value)` handles (`PROXY_MARKER`) are unwrapped to remote proxies in `"remote-refs"` mode.
+ * - `AsyncIterable<T>` values are preserved in `"streaming"` mode.
  * - Function leaves (whether at root or nested inside returned objects/arrays) are typed as async remote functions
- *   returning a `Promise`; at runtime, returned function leaves cross by reference only on `kkrpc/remote-refs`
- *   (not on the plain core channel or unary HTTP transport).
- * - If a closure returns another closure or an object containing functions, they are recursively transformed as well.
+ *   returning a `Promise` in `"remote-refs"` mode (and `never` in `"core"` / `"streaming"` modes).
  */
-export type RemoteValue<T> =
+export type RemoteValue<T, Mode extends RemoteMode = "core"> =
 	IsAny<T> extends true
 		? T
 		: T extends RemoteProperty<any>
 			? T
-			: T extends Builtin
-				? T
-				: T extends AnyFunction
-					? (...args: Parameters<T>) => PromisifyReturn<ReturnType<T>>
-					: T extends { readonly [PROXY_MARKER]: true }
-						? Remote<Omit<T, typeof PROXY_MARKER>>
-						: T extends readonly unknown[]
-							? { [K in keyof T]: RemoteValue<T[K]> }
-							: T extends object
-								? {
-										[K in keyof T]: RemoteValue<T[K]>
-									}
-								: T
+			: T extends { readonly [PROXY_MARKER]: true }
+				? Mode extends "remote-refs"
+					? T extends AnyFunction
+						? Remote<T, Mode>
+						: T extends object
+							? RemoteObject<T, Mode>
+							: T
+					: never
+				: Mode extends "streaming"
+					? T extends AsyncIterable<infer U>
+						? AsyncIterable<RemoteValue<U, Mode>>
+						: T extends Builtin
+							? T
+							: T extends AnyFunction
+								? never
+								: T extends readonly unknown[]
+									? { [K in keyof T]: RemoteValue<T[K], Mode> }
+									: T extends object
+										? { [K in keyof T]: RemoteValue<T[K], Mode> }
+										: T
+					: T extends Builtin
+						? T
+						: T extends AnyFunction
+							? Mode extends "remote-refs"
+								? (...args: Parameters<T>) => PromisifyReturn<ReturnType<T>, Mode>
+								: never
+							: T extends readonly unknown[]
+								? { [K in keyof T]: RemoteValue<T[K], Mode> }
+								: T extends object
+									? { [K in keyof T]: RemoteValue<T[K], Mode> }
+									: T
 
 /**
- * Transform a function return type to a Promise, preserving existing Promises and AsyncIterables,
- * while recursively promisifying any function leaves inside returned objects, closures, or streams.
+ * Transform a function return type to a Promise (non-distributive over unions),
+ * preserving `AsyncIterable<T>` in `"streaming"` mode and recursively transforming
+ * values crossing the RPC boundary.
  */
-export type PromisifyReturn<R> =
-	R extends Promise<infer U>
-		? Promise<RemoteValue<U>>
-		: R extends AsyncIterable<infer U>
-			? AsyncIterable<RemoteValue<U>>
-			: Promise<RemoteValue<R>>
+export type PromisifyReturn<R, Mode extends RemoteMode = "core"> =
+	IsAny<R> extends true
+		? Promise<any>
+		: [R] extends [never]
+			? Promise<never>
+			: Mode extends "streaming"
+				? [R] extends [AsyncIterable<infer U>]
+					? AsyncIterable<RemoteValue<U, Mode>>
+					: Promise<RemoteValue<Awaited<R>, Mode>>
+				: Promise<RemoteValue<Awaited<R>, Mode>>
 
-type PromisifyConstructorReturn<R> =
-	R extends Promise<infer U> ? Promise<RemoteValue<U>> : Promise<RemoteValue<R>>
+type PromisifyConstructorReturn<R, Mode extends RemoteMode = "core"> =
+	IsAny<R> extends true
+		? Promise<any>
+		: [R] extends [never]
+			? Promise<never>
+			: Promise<RemoteValue<Awaited<R>, Mode>>
 
-type RemoteCallable<T> = T extends new (...args: infer CA) => infer CR
+type RemoteCallable<T, Mode extends RemoteMode = "core"> = T extends new (
+	...args: infer CA
+) => infer CR
 	? T extends (...args: infer FA) => infer FR
-		? ((...args: FA) => PromisifyReturn<FR>) & (new (...args: CA) => PromisifyConstructorReturn<CR>)
-		: new (...args: CA) => PromisifyConstructorReturn<CR>
+		? ((...args: FA) => PromisifyReturn<FR, Mode>) &
+				(new (...args: CA) => PromisifyConstructorReturn<CR, Mode>)
+		: new (...args: CA) => PromisifyConstructorReturn<CR, Mode>
 	: T extends (...args: infer FA) => infer FR
-		? (...args: FA) => PromisifyReturn<FR>
+		? (...args: FA) => PromisifyReturn<FR, Mode>
 		: never
 
-type RemoteMember<V> =
+type RemoteMember<V, Mode extends RemoteMode = "core"> =
 	IsAny<V> extends true
 		? V
 		: [V] extends [RemoteProperty<any>]
 			? V
-			: [V] extends [Builtin]
+			: [Exclude<V, undefined>] extends [never]
 				? RemoteProperty<V>
-				: [Exclude<V, undefined>] extends [never]
+				: [Exclude<V, undefined>] extends [Builtin]
 					? RemoteProperty<V>
-					: [Exclude<V, undefined>] extends [AnyFunction | AnyConstructor]
-						? undefined extends V
-							? RemoteCallable<Exclude<V, undefined>> | undefined
-							: RemoteCallable<V>
-						: [V] extends [object]
-							? Remote<V>
-							: RemoteProperty<V>
+					: [Exclude<V, undefined>] extends [readonly unknown[]]
+						? RemoteProperty<RemoteValue<V, Mode>>
+						: [Exclude<V, undefined>] extends [AnyFunction | AnyConstructor]
+							? undefined extends V
+								? RemoteCallable<Exclude<V, undefined>, Mode> | undefined
+								: RemoteCallable<V, Mode>
+							: [Exclude<V, undefined>] extends [object]
+								? undefined extends V
+									? Remote<Exclude<V, undefined>, Mode> | undefined
+									: Remote<V, Mode>
+								: RemoteProperty<V>
 
 /**
  * Recursively transforms a local API interface into a type-safe remote RPC proxy client interface.
  *
- * - Methods returning `T` are transformed to return `Promise<RemoteValue<T>>`.
- * - Methods returning `Promise<T>` or `AsyncIterable<T>` are preserved while transforming leaf functions.
- * - Constructors returning `Instance` (or `Promise<Instance>`) are transformed to return `Promise<RemoteValue<Instance>>`.
- * - Plain non-function leaf properties become `readonly RemoteProperty<T>` to reflect asynchronous
- *   property access (`await api.property`) and deterministic mutation via `setProperty(api.property, newValue)`.
+ * - Methods returning `T` are transformed to return `Promise<RemoteValue<T, Mode>>`.
+ * - Methods returning `AsyncIterable<T>` are preserved in `"streaming"` mode.
+ * - Constructors returning `Instance` (or `Promise<Instance>`) are transformed to return `Promise<RemoteValue<Instance, Mode>>`.
+ * - Plain non-function leaf properties (including arrays, tuples, and built-ins) become `readonly RemoteProperty<T>`
+ *   to reflect asynchronous property access (`await api.property`) and deterministic mutation via `setProperty(api.property, newValue)`.
  * - Nested objects are recursively transformed without being wrapped in `Promise`,
  *   preserving chainable dot-access syntax (e.g. `api.math.add(1, 2)`).
  */
-export type Remote<T> =
+export type Remote<T, Mode extends RemoteMode = "core"> =
 	IsAny<T> extends true
 		? T
 		: T extends RemoteProperty<any>
 			? T
 			: T extends Builtin
 				? RemoteProperty<T>
-				: T extends new (...args: infer CA) => infer CR
-					? T extends (...args: infer FA) => infer FR
-						? ((...args: FA) => PromisifyReturn<FR>) &
-								(new (...args: CA) => PromisifyConstructorReturn<CR>)
-						: new (...args: CA) => PromisifyConstructorReturn<CR>
-					: T extends (...args: infer FA) => infer FR
-						? (...args: FA) => PromisifyReturn<FR>
-						: T extends object
-							? {
-									readonly [K in Exclude<keyof T, typeof PROXY_MARKER>]: RemoteMember<T[K]>
-								}
-							: RemoteProperty<T>
+				: T extends readonly unknown[]
+					? RemoteProperty<RemoteValue<T, Mode>>
+					: T extends new (...args: infer CA) => infer CR
+						? T extends (...args: infer FA) => infer FR
+							? ((...args: FA) => PromisifyReturn<FR, Mode>) &
+									(new (...args: CA) => PromisifyConstructorReturn<CR, Mode>)
+							: new (...args: CA) => PromisifyConstructorReturn<CR, Mode>
+						: T extends (...args: infer FA) => infer FR
+							? (...args: FA) => PromisifyReturn<FR, Mode>
+							: T extends object
+								? RemoteObject<T, Mode>
+								: RemoteProperty<T>
 
 /**
  * Error branding type emitted when a callback in a one-way exposed API violates the `void` return constraint.
@@ -180,27 +232,42 @@ export type HttpCallbackError<
 }
 
 /**
- * Recursively validate whether a type (parameter, option, or nested structure) contains only valid one-way callbacks.
+ * Recursively validate whether a nested value (inside parameter objects or arrays) contains forbidden callbacks.
+ * Core one-way `RPCChannel` only encodes top-level function arguments; nested callbacks require `kkrpc/remote-refs`.
  */
-export type ValidateOneWayParam<T> = T extends Builtin
-	? T
-	: T extends AnyFunction
-		? ReturnType<T> extends void | undefined
-			? (...args: ValidateOneWayArgs<Parameters<T>>) => ReturnType<T>
-			: (...args: Parameters<T>) => OneWayCallbackError
-		: T extends Array<infer E>
-			? Array<ValidateOneWayParam<E>>
-			: T extends ReadonlyArray<infer E>
-				? ReadonlyArray<ValidateOneWayParam<E>>
-				: T extends object
+export type ValidateOneWayParam<T> =
+	IsAny<T> extends true
+		? T
+		: T extends Builtin
+			? T
+			: T extends AnyFunction
+				? OneWayCallbackError<"Nested callbacks require kkrpc/remote-refs">
+				: T extends readonly unknown[]
 					? { [K in keyof T]: ValidateOneWayParam<T[K]> }
-					: T
+					: T extends object
+						? { [K in keyof T]: ValidateOneWayParam<T[K]> }
+						: T
+
+type ValidateOneWayCallbackArgs<T extends unknown[]> = {
+	[K in keyof T]: ValidateOneWayParam<T[K]>
+}
+
+type ValidateOneWayArg<T> =
+	IsAny<T> extends true
+		? T
+		: T extends Builtin
+			? T
+			: T extends AnyFunction
+				? ReturnType<T> extends void | undefined
+					? (...args: ValidateOneWayCallbackArgs<Parameters<T>>) => ReturnType<T>
+					: (...args: Parameters<T>) => OneWayCallbackError
+				: ValidateOneWayParam<T>
 
 /**
  * Recursively validate an argument tuple for one-way callbacks.
  */
 export type ValidateOneWayArgs<T extends unknown[]> = {
-	[K in keyof T]: ValidateOneWayParam<T[K]>
+	[K in keyof T]: ValidateOneWayArg<T[K]>
 }
 
 type ValidateOneWayMember<V> = 0 extends 1 & V
@@ -209,17 +276,20 @@ type ValidateOneWayMember<V> = 0 extends 1 & V
 		? V
 		: V extends ReadonlyArray<any>
 			? V
-			: V extends AnyFunction
-				? (...args: ValidateOneWayArgs<Parameters<V>>) => ReturnType<V>
-				: V extends AnyConstructor
-					? V
+			: V extends new (...args: infer CA) => infer CR
+				? V extends (...args: infer FA) => infer FR
+					? ((...args: ValidateOneWayArgs<FA>) => FR) &
+							(new (...args: ValidateOneWayArgs<CA>) => CR)
+					: new (...args: ValidateOneWayArgs<CA>) => CR
+				: V extends AnyFunction
+					? (...args: ValidateOneWayArgs<Parameters<V>>) => ReturnType<V>
 					: V extends object
 						? ValidateOneWayAPI<V>
 						: V
 
 /**
  * Constrain an exposed API object for one-way communication channels (default core `kkrpc`).
- * All callbacks in method parameters (and nested within parameter objects) must return `void`.
+ * Top-level callbacks in method parameters must return `void`; nested callbacks inside objects/arrays are rejected.
  */
 export type ValidateOneWayAPI<T> = {
 	[K in keyof T]: ValidateOneWayMember<T[K]>
@@ -228,19 +298,20 @@ export type ValidateOneWayAPI<T> = {
 /**
  * Recursively validate whether a type (parameter, option, or nested structure) contains only valid bidirectional callbacks.
  */
-export type ValidateBiDirectionalParam<T> = T extends Builtin
-	? T
-	: T extends AnyFunction
-		? ReturnType<T> extends Promise<any> | void | undefined
-			? (...args: ValidateBiDirectionalArgs<Parameters<T>>) => ReturnType<T>
-			: (...args: Parameters<T>) => BiDirectionalCallbackError
-		: T extends Array<infer E>
-			? Array<ValidateBiDirectionalParam<E>>
-			: T extends ReadonlyArray<infer E>
-				? ReadonlyArray<ValidateBiDirectionalParam<E>>
-				: T extends object
+export type ValidateBiDirectionalParam<T> =
+	IsAny<T> extends true
+		? T
+		: T extends Builtin
+			? T
+			: T extends AnyFunction
+				? ReturnType<T> extends Promise<any> | void | undefined
+					? (...args: ValidateBiDirectionalArgs<Parameters<T>>) => ReturnType<T>
+					: (...args: Parameters<T>) => BiDirectionalCallbackError
+				: T extends readonly unknown[]
 					? { [K in keyof T]: ValidateBiDirectionalParam<T[K]> }
-					: T
+					: T extends object
+						? { [K in keyof T]: ValidateBiDirectionalParam<T[K]> }
+						: T
 
 /**
  * Recursively validate an argument tuple for bidirectional callbacks.
@@ -255,10 +326,13 @@ type ValidateBiDirectionalMember<V> = 0 extends 1 & V
 		? V
 		: V extends ReadonlyArray<any>
 			? V
-			: V extends AnyFunction
-				? (...args: ValidateBiDirectionalArgs<Parameters<V>>) => ReturnType<V>
-				: V extends AnyConstructor
-					? V
+			: V extends new (...args: infer CA) => infer CR
+				? V extends (...args: infer FA) => infer FR
+					? ((...args: ValidateBiDirectionalArgs<FA>) => FR) &
+							(new (...args: ValidateBiDirectionalArgs<CA>) => CR)
+					: new (...args: ValidateBiDirectionalArgs<CA>) => CR
+				: V extends AnyFunction
+					? (...args: ValidateBiDirectionalArgs<Parameters<V>>) => ReturnType<V>
 					: V extends object
 						? ValidateBiDirectionalAPI<V>
 						: V
@@ -274,17 +348,18 @@ export type ValidateBiDirectionalAPI<T> = {
 /**
  * Recursively validate whether a type contains any function/callback values (forbidden over unary HTTP).
  */
-export type ValidateHttpParam<T> = T extends Builtin
-	? T
-	: T extends AnyFunction
-		? HttpCallbackError
-		: T extends Array<infer E>
-			? Array<ValidateHttpParam<E>>
-			: T extends ReadonlyArray<infer E>
-				? ReadonlyArray<ValidateHttpParam<E>>
-				: T extends object
+export type ValidateHttpParam<T> =
+	IsAny<T> extends true
+		? T
+		: T extends Builtin
+			? T
+			: T extends AnyFunction
+				? HttpCallbackError
+				: T extends readonly unknown[]
 					? { [K in keyof T]: ValidateHttpParam<T[K]> }
-					: T
+					: T extends object
+						? { [K in keyof T]: ValidateHttpParam<T[K]> }
+						: T
 
 /**
  * Recursively validate an argument tuple for unary HTTP transport.
@@ -299,10 +374,12 @@ type ValidateHttpMember<V> = 0 extends 1 & V
 		? V
 		: V extends ReadonlyArray<any>
 			? V
-			: V extends AnyFunction
-				? (...args: ValidateHttpArgs<Parameters<V>>) => ReturnType<V>
-				: V extends AnyConstructor
-					? V
+			: V extends new (...args: infer CA) => infer CR
+				? V extends (...args: infer FA) => infer FR
+					? ((...args: ValidateHttpArgs<FA>) => FR) & (new (...args: ValidateHttpArgs<CA>) => CR)
+					: new (...args: ValidateHttpArgs<CA>) => CR
+				: V extends AnyFunction
+					? (...args: ValidateHttpArgs<Parameters<V>>) => ReturnType<V>
 					: V extends object
 						? ValidateHttpAPI<V>
 						: V
