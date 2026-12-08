@@ -16,9 +16,32 @@ import type { RPCChannelOptions } from "../core/channel.ts"
 import type { RPCMessage } from "../core/protocol.ts"
 import { StreamingRPCChannel } from "../core/streaming-channel.ts"
 import type { Transport } from "../core/transport.ts"
+import type {
+	PromisifyReturn as CorePromisifyReturn,
+	Remote as CoreRemote,
+	RemoteValue as CoreRemoteValue,
+	RemoteMode,
+	ValidateOneWayAPI
+} from "../core/types.ts"
 
+export { setProperty } from "../core/channel.ts"
 export { StreamingRPCChannel, StreamingRPCChannel as RPCChannel }
 export type { RPCChannelOptions }
+export type {
+	AnyConstructor,
+	AnyFunction,
+	OneWayCallbackError,
+	REMOTE_PROPERTY_BRAND,
+	RemoteMode,
+	RemoteProperty,
+	ValidateOneWayAPI,
+	ValidateOneWayArgs,
+	ValidateOneWayParam
+} from "../core/types.ts"
+
+export type Remote<T, Mode extends RemoteMode = "streaming"> = CoreRemote<T, Mode>
+export type RemoteValue<T, Mode extends RemoteMode = "streaming"> = CoreRemoteValue<T, Mode>
+export type PromisifyReturn<R, Mode extends RemoteMode = "streaming"> = CorePromisifyReturn<R, Mode>
 export { transfer } from "../core/transfer.ts"
 export type {
 	RPCError,
@@ -41,19 +64,32 @@ export interface ExposedController<
 	dispose(): void
 }
 
-const channels = new WeakMap<object, StreamingRPCChannel<object, object>>()
+const channels = new WeakMap<object, { destroy(): void }>()
 
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
 	options: Omit<RPCChannelOptions<object>, "expose"> = {}
-): RemoteAPI {
+): Remote<RemoteAPI, "streaming"> {
 	const channel = new StreamingRPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
-	channels.set(api, channel as StreamingRPCChannel<object, object>)
+	channels.set(api, channel)
 	return api
 }
 
-export function expose<LocalAPI extends object, RemoteAPI extends object = object>(
+export function wrapRaw<RemoteAPI extends object = object>(
+	transport: Transport<RPCMessage>,
+	options: Omit<RPCChannelOptions<object>, "expose"> = {}
+): RemoteAPI {
+	const channel = new StreamingRPCChannel<object, RemoteAPI>(transport, options)
+	const api = channel.getRawAPI()
+	channels.set(api, channel)
+	return api
+}
+
+export function expose<
+	LocalAPI extends ValidateOneWayAPI<LocalAPI>,
+	RemoteAPI extends object = object
+>(
 	api: LocalAPI,
 	transport: Transport<RPCMessage>,
 	options: Omit<RPCChannelOptions<LocalAPI>, "expose"> = {}

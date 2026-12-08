@@ -1,14 +1,14 @@
-import { apiImplementationNested } from "@kksh/demo-api"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHttpHandler } from "kkrpc/http"
 import { runHttpDemoClient } from "./client"
+import { httpDemoApi } from "./src/api"
 
 describe("http-demo client", () => {
 	let server: ReturnType<typeof Bun.serve>
 	let url: string
 
 	beforeAll(() => {
-		const handler = createHttpHandler(apiImplementationNested)
+		const handler = createHttpHandler(httpDemoApi)
 
 		server = Bun.serve({
 			port: 0,

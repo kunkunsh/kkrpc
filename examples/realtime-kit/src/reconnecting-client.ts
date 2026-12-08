@@ -10,7 +10,7 @@
  * the handshake and the subscriptions, and reports `syncing` / `online` through the context.
  */
 import { dispose, wrap } from "kkrpc/streaming"
-import type { RPCMessage, Transport } from "kkrpc/streaming"
+import type { Remote, RPCMessage, Transport } from "kkrpc/streaming"
 import { webSocketTransport } from "kkrpc/ws"
 
 export type ClientStatus =
@@ -23,9 +23,9 @@ export type ClientStatus =
 	| "incompatible"
 	| "disposed"
 
-export interface AttemptContext<TApi> {
+export interface AttemptContext<TApi extends object> {
 	/** The typed proxy for this attempt. Invalid after the attempt ends. */
-	api: TApi
+	api: Remote<TApi>
 	generation: number
 	/** False once the attempt was closed or superseded. Check after every `await`. */
 	isCurrent(): boolean
@@ -33,7 +33,7 @@ export interface AttemptContext<TApi> {
 	setStatus(status: "syncing" | "online", detail?: string): void
 }
 
-export interface ReconnectingClientOptions<TApi> {
+export interface ReconnectingClientOptions<TApi extends object> {
 	url: string
 	/**
 	 * Called once the socket is open and `api` is ready. Do the handshake and start subscriptions.
@@ -54,11 +54,11 @@ export interface ReconnectingClientOptions<TApi> {
 	wrapTransport?: (transport: Transport<RPCMessage>) => Transport<RPCMessage>
 }
 
-interface Attempt<TApi> {
+interface Attempt<TApi extends object> {
 	generation: number
 	socket: WebSocket
 	transport: Transport<RPCMessage>
-	api?: TApi
+	api?: Remote<TApi>
 	closed: boolean
 }
 
@@ -97,7 +97,7 @@ export class ReconnectingClient<TApi extends object> {
 	}
 
 	/** The API of the live attempt, only while `online`. */
-	get liveApi(): TApi | undefined {
+	get liveApi(): Remote<TApi> | undefined {
 		return this.status === "online" ? this.attempt?.api : undefined
 	}
 

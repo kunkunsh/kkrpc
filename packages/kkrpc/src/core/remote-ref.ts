@@ -52,6 +52,19 @@ const explicitProxyTargets = new WeakSet<object>()
 const remoteProxyRegistry = new WeakMap<object, RemoteProxyRecord>()
 
 /**
+ * Type-level brand attached to values returned by `proxy()`.
+ * Erased at runtime (no property is added to the object).
+ */
+export declare const PROXY_MARKER: unique symbol
+
+/**
+ * Type-level wrapper indicating a value was explicitly marked with `proxy()`.
+ */
+export type ProxyMarked<T extends object> = T & {
+	readonly [PROXY_MARKER]: true
+}
+
+/**
  * Mark an object or function to cross `kkrpc/remote-refs` by reference.
  *
  * The marker is persistent and non-enumerable because it is stored in a
@@ -59,12 +72,12 @@ const remoteProxyRegistry = new WeakMap<object, RemoteProxyRecord>()
  * function values are automatically passed by reference even without `proxy()`.
  * Use `proxy()` for explicit object handles, or when `autoProxy: false` is configured.
  */
-export function proxy<T extends object>(value: T): T {
+export function proxy<T extends object>(value: T): ProxyMarked<T> {
 	if ((typeof value !== "object" && typeof value !== "function") || value === null) {
 		throw new TypeError("proxy() requires an object or function value")
 	}
 	explicitProxyTargets.add(value)
-	return value
+	return value as ProxyMarked<T>
 }
 
 /** Return whether a local value has been marked with `proxy(value)`. */

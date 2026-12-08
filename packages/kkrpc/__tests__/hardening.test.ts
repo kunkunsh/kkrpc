@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { iframeChildTransportReady, type WindowLike } from "../src/entries/iframe.ts"
-import { RPCChannel } from "../src/entries/mod.ts"
+import { RPCChannel, setProperty } from "../src/entries/mod.ts"
 import type { RPCMessage, Transport } from "../src/entries/mod.ts"
 import { proxy, RPCChannel as RemoteReferenceRPCChannel } from "../src/entries/remote-refs.ts"
 
@@ -48,11 +48,69 @@ describe("onUncaughtError", () => {
 			onUncaughtError: (_error, context) => errors.push(context)
 		})
 		new RPCChannel(serverT, { expose: target })
-		;(client.getAPI() as { locked: number }).locked = 5
+		;(client.getAPI() as unknown as { locked: number }).locked = 5
 		await flush()
 		expect(errors).toHaveLength(1)
 		expect(errors[0].kind).toBe("set")
 		expect(errors[0].path).toEqual(["locked"])
+	})
+
+	test("setProperty rejects when remote set fails", async () => {
+		const [clientT, serverT] = createPair()
+		const target = {} as { locked: number }
+		Object.defineProperty(target, "locked", {
+			get: () => 0,
+			set: () => {
+				throw new Error("cannot set locked")
+			},
+			enumerable: true
+		})
+		const client = new RPCChannel<object, { locked: number }>(clientT)
+		new RPCChannel(serverT, { expose: target })
+		await expect(setProperty(client.getAPI().locked, 5)).rejects.toThrow("cannot set locked")
+	})
+
+	test("setProperty rejects on frozen properties for both core and remote-refs", async () => {
+		for (const ChannelCtor of [RPCChannel, RemoteReferenceRPCChannel] as const) {
+			const [clientT, serverT] = createPair()
+			const target = { count: 1, frozen: Object.freeze({ count: 1 }) }
+			const client = new (ChannelCtor as typeof RPCChannel)<object, typeof target>(clientT)
+			const server = new (ChannelCtor as typeof RPCChannel)<typeof target, object>(serverT, {
+				expose: target
+			})
+			const remote = client.getAPI()
+
+			expect(await setProperty(remote.count, 42)).toBeUndefined()
+			expect(target.count).toBe(42)
+			await expect(setProperty(remote.frozen.count, 2)).rejects.toThrow(/Cannot set frozen\.count/)
+
+			client.destroy()
+			server.destroy()
+		}
+	})
+
+	test("setProperty updates writable properties and rejects on frozen properties for kkrpc/streaming", async () => {
+		const {
+			dispose,
+			expose,
+			setProperty: streamingSetProperty,
+			wrap
+		} = await import("../src/entries/streaming.ts")
+		const [clientT, serverT] = createPair()
+		const target = { count: 1, frozen: Object.freeze({ count: 1 }) }
+		const server = expose(target, serverT)
+		const remote = wrap<typeof target>(clientT)
+
+		expect(await remote.count).toBe(1)
+		expect(await streamingSetProperty(remote.count, 42)).toBeUndefined()
+		expect(target.count).toBe(42)
+		expect(await remote.count).toBe(42)
+		await expect(streamingSetProperty(remote.frozen.count, 2)).rejects.toThrow(
+			/Cannot set frozen\.count/
+		)
+
+		dispose(remote)
+		server.dispose()
 	})
 
 	test("reports a throwing callback invocation", async () => {

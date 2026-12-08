@@ -1,8 +1,8 @@
 import { createServer } from "node:http"
-import { apiImplementationNested } from "@kksh/demo-api"
 import { createHttpHandler } from "kkrpc/http"
+import { httpDemoApi } from "./api"
 
-const handler = createHttpHandler(apiImplementationNested)
+const handler = createHttpHandler(httpDemoApi)
 
 const server = createServer(async (req, res) => {
 	// Handle RPC endpoint

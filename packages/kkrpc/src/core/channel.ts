@@ -35,6 +35,7 @@ import type {
 } from "./protocol.ts"
 import { takeTransferDescriptor } from "./transfer.ts"
 import type { Transport } from "./transport.ts"
+import type { Remote, RemoteMode, RemoteProperty } from "./types.ts"
 import { generateId } from "./utils.ts"
 
 /** Options used to configure an `RPCChannel`. */
@@ -102,6 +103,9 @@ export const NO_VALUE = Symbol("kkrpc.noValue")
 
 /** Symbol used to derive a per-call-options proxy from an existing remote proxy. Exported for subclass createProxy() overrides. */
 export const CALL_OPTIONS = Symbol("kkrpc.callOptions")
+
+/** Symbol used by `setProperty()` to perform an explicit awaited `set` on a remote property proxy. */
+export const REMOTE_SET = Symbol.for("kkrpc.remote-set")
 
 /** Normalize an aborted signal into a rejection error. Exported for subclass request() overrides. */
 export function toAbortError(signal: AbortSignal): Error {
@@ -262,6 +266,28 @@ export function withCallOptions<T extends object>(api: T, options: CallOptions):
 	return (derive as (options: CallOptions) => T)(options)
 }
 
+/**
+ * Deterministically set a remote property and await confirmation from the remote host.
+ *
+ * Unlike direct assignment (`api.prop = value`), which is fire-and-forget, `setProperty()`
+ * returns a `Promise<void>` that resolves once the remote assignment succeeds and rejects if
+ * the remote property is non-writable, frozen, disallowed, or its setter throws.
+ *
+ * ```ts
+ * import { setProperty, wrap } from "kkrpc"
+ *
+ * const api = wrap<RemoteAPI>(transport)
+ * await setProperty(api.config.theme, "dark")
+ * ```
+ */
+export function setProperty<T>(target: RemoteProperty<T>, value: T): Promise<void> {
+	const setter = (target as unknown as Record<symbol, unknown> | null | undefined)?.[REMOTE_SET]
+	if (typeof setter !== "function") {
+		return Promise.reject(new TypeError("setProperty() requires a remote property proxy"))
+	}
+	return (setter as (newValue: T) => Promise<void>)(value)
+}
+
 export function toRPCError(error: unknown): RPCError {
 	if (error instanceof Error) {
 		const result: RPCError = { n: error.name, m: error.message, s: error.stack }
@@ -356,7 +382,11 @@ export function getParent(root: unknown, path: string[]): { parent: object; key:
 /**
  * Owns one RPC transport, exposes an optional local API, and creates a typed remote proxy.
  */
-export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends object = object> {
+export class RPCChannel<
+	LocalAPI extends object = object,
+	RemoteAPI extends object = object,
+	Mode extends RemoteMode = "core"
+> {
 	// Owner side: callback id -> the local function invoked when a `cb` message arrives.
 	private callbacks = new Map<string, (...args: unknown[]) => unknown>()
 	// Owner side: dedup so the same function passed repeatedly reuses one id.
@@ -443,7 +473,12 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 	}
 
 	/** Return a typed proxy that sends operations to the remote API. */
-	getAPI(): RemoteAPI {
+	getAPI(): Remote<RemoteAPI, Mode> {
+		return this.createProxy([]) as Remote<RemoteAPI, Mode>
+	}
+
+	/** Return an un-transformed proxy typed directly as `RemoteAPI`. */
+	getRawAPI(): RemoteAPI {
 		return this.createProxy([]) as RemoteAPI
 	}
 
@@ -477,6 +512,11 @@ export class RPCChannel<LocalAPI extends object = object, RemoteAPI extends obje
 					if (path.length === 0) return undefined
 					const promise = this.request("get", path, undefined, NO_VALUE, callOptions)
 					return promise.then.bind(promise)
+				}
+				if (property === REMOTE_SET) {
+					if (path.length === 0) return undefined
+					return (newValue: unknown) =>
+						this.request("set", path, undefined, newValue, callOptions).then(() => undefined)
 				}
 				if (typeof property === "symbol") return Reflect.get(target, property, receiver)
 				return this.createProxy([...path, property], callOptions)

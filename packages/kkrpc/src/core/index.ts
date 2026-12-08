@@ -11,13 +11,37 @@ import { RPCChannel } from "./channel.ts"
 import type { RPCChannelOptions } from "./channel.ts"
 import type { RPCMessage } from "./protocol.ts"
 import type { Transport } from "./transport.ts"
+import type { Remote, ValidateOneWayAPI } from "./types.ts"
 
 export { RPCChannel }
 export type { CallOptions, RPCChannelOptions } from "./channel.ts"
+export type {
+	AnyConstructor,
+	AnyFunction,
+	BiDirectionalCallbackError,
+	HttpCallbackError,
+	OneWayCallbackError,
+	PromisifyReturn,
+	REMOTE_PROPERTY_BRAND,
+	Remote,
+	RemoteMode,
+	RemoteProperty,
+	RemoteValue,
+	ValidateBiDirectionalAPI,
+	ValidateBiDirectionalArgs,
+	ValidateBiDirectionalParam,
+	ValidateHttpAPI,
+	ValidateHttpArgs,
+	ValidateHttpParam,
+	ValidateOneWayAPI,
+	ValidateOneWayArgs,
+	ValidateOneWayParam
+} from "./types.ts"
 export {
 	RPCCallbackReleasedError,
 	releaseCallback,
 	RPCTransportClosedError,
+	setProperty,
 	withCallOptions
 } from "./channel.ts"
 export { transfer } from "./transfer.ts"
@@ -62,7 +86,7 @@ export interface ExposedController<
 	dispose(): void
 }
 
-const channels = new WeakMap<object, RPCChannel<object, object>>()
+const channels = new WeakMap<object, { destroy(): void }>()
 
 /**
  * Create a typed proxy for a remote API exposed on the other side of a transport.
@@ -81,10 +105,28 @@ const channels = new WeakMap<object, RPCChannel<object, object>>()
 export function wrap<RemoteAPI extends object = object>(
 	transport: Transport<RPCMessage>,
 	options: Omit<RPCChannelOptions<object>, "expose"> = {}
-): RemoteAPI {
+): Remote<RemoteAPI, "core"> {
 	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
 	const api = channel.getAPI()
-	channels.set(api, channel as RPCChannel<object, object>)
+	channels.set(api, channel)
+	return api
+}
+
+/**
+ * Create an un-transformed proxy for a remote API where `RemoteAPI` is already
+ * typed as the exact client interface (escape hatch for generic methods,
+ * overloads, or direct property assignment).
+ *
+ * The returned proxy is registered for disposal, so `dispose(proxy)` tears down
+ * the underlying channel.
+ */
+export function wrapRaw<RemoteAPI extends object = object>(
+	transport: Transport<RPCMessage>,
+	options: Omit<RPCChannelOptions<object>, "expose"> = {}
+): RemoteAPI {
+	const channel = new RPCChannel<object, RemoteAPI>(transport, options)
+	const api = channel.getRawAPI()
+	channels.set(api, channel)
 	return api
 }
 
@@ -94,7 +136,10 @@ export function wrap<RemoteAPI extends object = object>(
  * The returned controller can also access the remote side through `channel.getAPI()`
  * when the connection is bidirectional.
  */
-export function expose<LocalAPI extends object, RemoteAPI extends object = object>(
+export function expose<
+	LocalAPI extends ValidateOneWayAPI<LocalAPI>,
+	RemoteAPI extends object = object
+>(
 	api: LocalAPI,
 	transport: Transport<RPCMessage>,
 	options: Omit<RPCChannelOptions<LocalAPI>, "expose"> = {}
